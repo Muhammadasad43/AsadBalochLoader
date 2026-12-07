@@ -3,6 +3,7 @@
 import { createRequire } from 'node:module'
 import { kvGet, kvSet, kvDelete, encrypt, decrypt } from './storage.js'
 import { handleCommand, WELCOME, DEFAULT_PREFIX } from './commands.js'
+import { CpStore } from './cps.js'
 
 const require = createRequire(import.meta.url)
 
@@ -48,6 +49,7 @@ export class Bot {
     this.saveTimer = null
     this.now = now
     this.prefix = DEFAULT_PREFIX
+    this.cps = new CpStore() // saved messages (+CPSave)
     this.name = '' // display name of the connected Facebook account (shown on the dashboard)
     this.nameCache = new Map() // threadID -> { name, at }
     this.watchdogTimer = null
@@ -337,7 +339,7 @@ export class Bot {
     const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
     try {
-      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
+      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), cps: this.cps, prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
     } catch (e) {
       console.log(`[bot] command error: ${e?.message || e}`)
       await reply('⚠️ Something went wrong with that command.').catch(() => {})

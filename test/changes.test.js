@@ -24,7 +24,7 @@ test('help is short, has bold headings and every command', () => {
   const h = helpText('+')
   for (const w of ['Convo', 'Scheduler', 'IDs', 'ChatGPT', 'Settings', 'Formats']) assert.ok(h.includes(bold(w)), w)
   for (const c of ['+Convo [ID]', '+Convo Status', '+Stop Convo1', '+Scheduler [ID]', '+Scheduler Status', '+TakeGroupID', '+TakeInboxID', '+ChatGPT <question>', '+ChangePrefix']) assert.ok(h.includes(c), c)
-  assert.ok(h.split('\n').length <= 30)
+  assert.ok(h.split("\n").length <= 40)
   assert.ok(helpText('.').includes('.Convo [ID]'))
 })
 

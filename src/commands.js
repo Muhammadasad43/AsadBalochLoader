@@ -4,6 +4,7 @@
 //   +Convo Status / +Stop Convo1 / +Stop Convo all
 //   +Scheduler [ID] "message" <time>          send once, later
 //   +Scheduler Status / +Stop Scheduler1 / +Stop Scheduler all
+//   +CPSave Name > text / +CPEdit Name > text / +CPUnsave Name / +CPList    saved messages: use Name instead of "message"
 //   +ChatGPT <question> / +ChatGPT reset
 //   +TakeGroupID                              list your groups (name, members, ID)
 //   +TakeInboxID                              list your people/inbox chats (name, thread ID)
@@ -14,6 +15,7 @@ import { parseDelay, parseWhen, formatDelay, formatWhen } from './time.js'
 import { MIN_DELAY_MS, MAX_DELAY_MS } from './jobs.js'
 import { askChatGPT, resetChat } from './chatgpt.js'
 import { bold } from './format.js'
+import { checkText } from './cps.js'
 
 export const WELCOME = 'Welcome to LowfixBaloch Nexus Bot'
 
@@ -26,13 +28,21 @@ export function helpText(p = DEFAULT_PREFIX) {
     '',
     `🔁 ${bold('Convo')}`,
     `${p}Convo [ID] "message" <delay> [time]`,
+    `${p}Convo [ID] Name <delay> [time]`,
     `${p}Convo Status`,
     `${p}Stop Convo1 · ${p}Stop Convo all`,
     '',
     `⏰ ${bold('Scheduler')}`,
     `${p}Scheduler [ID] "message" <time>`,
+    `${p}Scheduler [ID] Name <time>`,
     `${p}Scheduler Status`,
     `${p}Stop Scheduler1 · ${p}Stop Scheduler all`,
+    '',
+    `📋 ${bold('Saved messages')}`,
+    `${p}CPSave Name > text`,
+    `${p}CPEdit Name > text`,
+    `${p}CPUnsave Name`,
+    `${p}CPList`,
     '',
     `🆔 ${bold('IDs')}`,
     `${p}TakeGroupID`,
@@ -48,7 +58,7 @@ export function helpText(p = DEFAULT_PREFIX) {
     `🕒 ${bold('Formats')}`,
     'Delay: 5s · 2min · 1h',
     'Time: 3:26PM · 3:26PM 30-Dec (PKT)',
-    '[ ] = optional',
+    '[ ] = optional · Name = a saved message',
   ].join('\n')
 }
 
@@ -87,15 +97,25 @@ export function formatInbox(threads, p = '+') {
 const Q = '["“”„]'
 
 // Optional thread ID, then the "quoted message". Returns { target, text, after } or { error }.
-function takeTargetAndMessage(rest, prefix = '+') {
+function takeTargetAndMessage(rest, prefix = '+', lookup) {
   let r = rest.trim()
   let target = null
-  const tm = r.match(new RegExp(`^(\\d{5,})\\s+(?=${Q})`))
+  const tm = r.match(/^(\d{5,})\s+(?=\S)/)
   if (tm) {
     target = tm[1]
     r = r.slice(tm[0].length)
   }
-  if (!new RegExp(`^${Q}`).test(r)) return { error: 'Put the message inside "quotes".' }
+  if (!new RegExp(`^${Q}`).test(r)) {
+    if (!lookup) return { error: 'Put the message inside "quotes".' }
+    // not in quotes: it must be the name of a saved message
+    const nm = r.match(/^([\p{L}\p{N}_-]{1,30})(?=\s|$)/u)
+    if (!nm) return { error: `Put the message inside "quotes", or use a saved name (${prefix}CPList).` }
+    const saved = lookup(nm[1])
+    if (saved === undefined) return { error: `No saved message called "${nm[1]}". Put the message in "quotes", or save it with ${prefix}CPSave ${nm[1]} > text` }
+    const c = checkText(saved, prefix)
+    if (c.error) return { error: `The saved message "${nm[1]}": ${c.error} Fix it with ${prefix}CPEdit ${nm[1]} > new text` }
+    return { target, text: c.text, after: r.slice(nm[0].length).trim() }
+  }
   const last = Math.max(r.lastIndexOf('"'), r.lastIndexOf('”'), r.lastIndexOf('“'))
   if (last <= 0) return { error: 'Close the message with a quote mark.' }
   const text = r.slice(1, last).trim()
@@ -107,8 +127,8 @@ function takeTargetAndMessage(rest, prefix = '+') {
 
 const stripBrackets = (s) => s.trim().replace(/^\[\s*/, '').replace(/\s*\]$/, '').trim()
 
-export function parseConvoArgs(rest, nowMs = Date.now(), prefix = '+') {
-  const t = takeTargetAndMessage(rest, prefix)
+export function parseConvoArgs(rest, nowMs = Date.now(), prefix = '+', lookup) {
+  const t = takeTargetAndMessage(rest, prefix, lookup)
   if (t.error) return t
   const dm = t.after.match(/^(\d+(?:\.\d+)?)\s*([a-z]+)\s*(.*)$/i)
   if (!dm) return { error: 'After the message give the delay, e.g. 5s, 2min, 1000ms.' }
@@ -130,8 +150,8 @@ export function parseConvoArgs(rest, nowMs = Date.now(), prefix = '+') {
   return { target: t.target, text: t.text, delayMs, startAt, shifted, immediate: !timeStr }
 }
 
-export function parseSchedulerArgs(rest, nowMs = Date.now(), prefix = '+') {
-  const t = takeTargetAndMessage(rest, prefix)
+export function parseSchedulerArgs(rest, nowMs = Date.now(), prefix = '+', lookup) {
+  const t = takeTargetAndMessage(rest, prefix, lookup)
   if (t.error) return t
   const timeStr = stripBrackets(t.after)
   if (!timeStr) return { error: 'Give the time after the message, e.g. 3:26PM or 3:26PM 30-Dec.' }
@@ -144,6 +164,41 @@ export function parseSchedulerArgs(rest, nowMs = Date.now(), prefix = '+') {
 const shiftNote = (shifted) => (shifted ? ' (tomorrow, because that time has passed today)' : '')
 
 // text: the full message. threadID: the chat it was typed in. reply(text) answers in that chat.
+// ── +CPSave / +CPEdit / +CPUnsave / +CPList ────────────────────────
+const CPNAME = '([\\p{L}\\p{N}_-]+)'
+const oneLine = (t, n) => {
+  const x = String(t).replace(/\s+/g, ' ').trim()
+  return x.length > n ? x.slice(0, n) + '…' : x
+}
+
+async function runCp(T, { cps, reply, P }) {
+  let m
+  try {
+    if (/^\+\s*cp\s*list\s*$/i.test(T)) {
+      await cps.ready()
+      const items = cps.list()
+      if (!items.length) return void (await reply(`📋 No saved messages yet.\n\nSave one: ${P}CPSave Math1 > your text`))
+      const lines = items.map((c, i) => `${i + 1}. ${c.name} — ${oneLine(c.text, 50)}`)
+      return void (await reply(`📋 ${bold('Saved messages')} (${items.length})\n\n${lines.join('\n')}`))
+    }
+    if ((m = T.match(new RegExp(`^\\+\\s*cp\\s*(?:unsave|delete)\\s+${CPNAME}\\s*$`, 'iu')))) {
+      const r = await cps.remove(m[1])
+      return void (await reply(r.error ? `⚠️ ${r.error}` : `🗑️ ${bold('Deleted')} ${r.item.name}`))
+    }
+    if ((m = T.match(new RegExp(`^\\+\\s*cp\\s*save\\s+${CPNAME}\\s*>\\s*([\\s\\S]*)$`, 'iu')))) {
+      const r = await cps.save(m[1], m[2], P)
+      return void (await reply(r.error ? `⚠️ ${r.error}` : `✅ ${bold('Saved')} ${r.item.name} (${r.item.text.length} characters)\n\nUse it: ${P}Convo ${r.item.name} 5s`))
+    }
+    if ((m = T.match(new RegExp(`^\\+\\s*cp\\s*edit\\s+${CPNAME}\\s*>\\s*([\\s\\S]*)$`, 'iu')))) {
+      const r = await cps.edit(m[1], m[2], P)
+      return void (await reply(r.error ? `⚠️ ${r.error}` : `✏️ ${bold('Updated')} ${r.item.name} (${r.item.text.length} characters)`))
+    }
+  } catch (e) {
+    return void (await reply(`⚠️ Could not use your saved messages: ${String(e?.message || e).slice(0, 120)}`))
+  }
+  await reply(`⚠️ Use:\n${P}CPSave Math1 > your text\n${P}CPEdit Math1 > new text\n${P}CPUnsave Math1\n${P}CPList`)
+}
+
 // Looks up the chat name of every chat a job runs in: { threadID: name }
 async function namesFor(jobs, getName) {
   const ids = [...new Set([...(jobs?.values?.() ?? [])].map((j) => j.thread))]
@@ -160,7 +215,7 @@ async function namesFor(jobs, getName) {
   return out
 }
 
-export async function handleCommand(text, { threadID, engine, reply, listThreads, threadName, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
+export async function handleCommand(text, { threadID, engine, reply, listThreads, threadName, cps, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
   const P = prefix
   const raw = text.trim()
   if (!raw.startsWith(P)) return false
@@ -190,6 +245,9 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
       return await reply(`⚠️ Could not load your chats: ${String(e?.message || e).slice(0, 150)}`), true
     }
     await reply(wantGroups ? formatGroups(threads, P) : formatInbox(threads, P))
+  } else if (/^\+\s*cp\s*(?:save|edit|unsave|delete|list)\b/i.test(T)) {
+    if (!cps) return await reply('⚠️ Saved messages are not available right now.'), true
+    await runCp(T, { cps, reply, P })
   } else if (/^\+\s*convo\s*status\s*$/i.test(T)) {
     await reply(engine.convoStatus(await namesFor(engine.convos, threadName)))
   } else if (/^\+\s*scheduler\s*status\s*$/i.test(T)) {
@@ -205,7 +263,16 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
   } else if (/^\+\s*convo\b/i.test(T)) {
     const rest = T.replace(/^\+\s*convo/i, '').trim()
     if (!rest || /^help$/i.test(rest)) return await reply(helpText(P)), true
-    const p = parseConvoArgs(rest, nowMs, P)
+    let lookup
+    if (cps) {
+      try {
+        await cps.ready()
+        lookup = (n) => cps.get(n)
+      } catch (e) {
+        return await reply(`⚠️ Could not load your saved messages: ${String(e?.message || e).slice(0, 120)}`), true
+      }
+    }
+    const p = parseConvoArgs(rest, nowMs, P, lookup)
     if (p.error) return await reply(`⚠️ ${p.error}\n\nExample: ${P}Convo "Hello" 5s 3:26PM`), true
     const r = await engine.addConvo({ thread: p.target || threadID, text: p.text, delayMs: p.delayMs, startAt: p.startAt, origin: threadID })
     if (r.error) return await reply(`⚠️ ${r.error}`), true
@@ -217,7 +284,16 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
   } else if (/^\+\s*scheduler\b/i.test(T)) {
     const rest = T.replace(/^\+\s*scheduler/i, '').trim()
     if (!rest || /^help$/i.test(rest)) return await reply(helpText(P)), true
-    const p = parseSchedulerArgs(rest, nowMs, P)
+    let lookup
+    if (cps) {
+      try {
+        await cps.ready()
+        lookup = (n) => cps.get(n)
+      } catch (e) {
+        return await reply(`⚠️ Could not load your saved messages: ${String(e?.message || e).slice(0, 120)}`), true
+      }
+    }
+    const p = parseSchedulerArgs(rest, nowMs, P, lookup)
     if (p.error) return await reply(`⚠️ ${p.error}\n\nExample: ${P}Scheduler "Good morning" 7:30AM 30-Dec`), true
     const r = await engine.addSchedule({ thread: p.target || threadID, text: p.text, at: p.at, origin: threadID })
     if (r.error) return await reply(`⚠️ ${r.error}`), true
