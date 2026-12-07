@@ -13,10 +13,12 @@ export async function initStorage() {
   const url = process.env.DATABASE_URL
   if (url) {
     const { default: pg } = await import('pg')
-    const cfg = { connectionString: url, max: 3 }
+    const cfg = { connectionString: url, max: 3, keepAlive: true }
     // external Render URLs need SSL; internal ones and URLs with sslmode= are handled by pg itself
     if (!/sslmode=/.test(url) && /\.render\.com/.test(url)) cfg.ssl = { rejectUnauthorized: false }
     pool = new pg.Pool(cfg)
+    // an idle connection dropped by the host must not crash the bot; the pool opens a new one
+    pool.on('error', (e) => console.log(`[storage] idle connection error: ${e?.message || e}`))
     await pool.query('CREATE TABLE IF NOT EXISTS nexus_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
     console.log('[storage] using Postgres')
   } else {

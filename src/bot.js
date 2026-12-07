@@ -27,6 +27,8 @@ const chunk = (text, size = 4000) => {
   return out
 }
 
+const LOGIN_TIMEOUT_MS = Number(process.env.LOGIN_TIMEOUT_MS) || 90_000
+
 const COOKIE_PROBLEM = /not logged in|checkpoint|login[_ ]blocked|login approval|appstate|c_user/i
 
 export class Bot {
@@ -44,6 +46,8 @@ export class Bot {
     this.seen = new Set()
     this.saveTimer = null
     this.now = now
+    this.watchdogTimer = null
+    this.stateSeen = { state: null, since: now() }
   }
 
   status() {
@@ -59,6 +63,25 @@ export class Bot {
         api.sendMessage(part, String(threadID), (err, info) => (err ? reject(err instanceof Error ? err : new Error(err.error || JSON.stringify(err))) : resolve(info)))
       })
     }
+  }
+
+  // Safety net: if the bot sits in "connecting"/"reconnecting" for too long, start a fresh connection attempt.
+  startWatchdog(everyMs = 60_000, stuckMs = 10 * 60_000) {
+    clearInterval(this.watchdogTimer)
+    this.watchdogTimer = setInterval(() => {
+      const t = this.now()
+      if (this.stateSeen.state !== this.state) {
+        this.stateSeen = { state: this.state, since: t }
+        return
+      }
+      const waiting = this.state === 'connecting' || this.state === 'reconnecting'
+      if (waiting && t - this.stateSeen.since > stuckMs) {
+        console.log(`[bot] watchdog: stuck in "${this.state}" for ${Math.round((t - this.stateSeen.since) / 1000)}s - trying again`)
+        this.stateSeen = { state: this.state, since: t }
+        this.start().catch((e) => console.log(`[bot] watchdog restart error: ${e?.message || e}`))
+      }
+    }, everyMs)
+    this.watchdogTimer.unref?.()
   }
 
   // ── life cycle ──────────────────────────────────────────────────────
@@ -113,10 +136,15 @@ export class Bot {
     try {
       const login = this.loginFn || defaultLogin()
       api = await new Promise((resolve, reject) => {
+        // a login that never answers must not leave the bot stuck in "connecting" forever
+        const t = setTimeout(() => reject(new Error('login timed out')), LOGIN_TIMEOUT_MS)
         login(
           { appState },
           { listenEvents: true, selfListen: true, logLevel: 'silent', autoMarkRead: false, autoMarkDelivery: false, online: false },
-          (err, a) => (err ? reject(err) : resolve(a))
+          (err, a) => {
+            clearTimeout(t)
+            err ? reject(err) : resolve(a)
+          }
         )
       })
     } catch (e) {

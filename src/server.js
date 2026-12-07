@@ -75,9 +75,16 @@ export function createServer(bot) {
     const url = (req.url || '/').split('?')[0]
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim()
     try {
-      if (req.method === 'GET' && url === '/health') {
+      // Render + UptimeRobot (GET or HEAD). Always 200 so the service never gets restarted for a Facebook problem.
+      if ((req.method === 'GET' || req.method === 'HEAD') && url === '/health') {
         res.writeHead(200, { ...HEADERS, 'content-type': 'text/plain' })
         return res.end('ok')
+      }
+      // Second UptimeRobot monitor: 503 while the Facebook bot is not online, so you get alerted.
+      if ((req.method === 'GET' || req.method === 'HEAD') && url === '/health/bot') {
+        const s = bot.status()
+        res.writeHead(s.state === 'online' ? 200 : 503, { ...HEADERS, 'content-type': 'text/plain' })
+        return res.end(s.state === 'online' ? 'ok online' : `bot ${s.state}`)
       }
       if (req.method === 'GET' && FILES[url]) {
         const [file, type] = FILES[url]

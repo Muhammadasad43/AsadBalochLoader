@@ -3,6 +3,7 @@ import { initStorage } from './storage.js'
 import { Bot } from './bot.js'
 import { JobEngine } from './jobs.js'
 import { createServer } from './server.js'
+import { startKeepAlive } from './keepalive.js'
 
 const PORT = Number(process.env.PORT) || 3000
 
@@ -17,6 +18,8 @@ server.listen(PORT, '0.0.0.0', () => console.log(`[server] LowfixBaloch Nexus li
 
 await engine.load()
 bot.start().catch((e) => console.log(`[bot] start error: ${e?.message || e}`))
+bot.startWatchdog()
+startKeepAlive()
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
