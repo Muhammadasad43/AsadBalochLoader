@@ -4,7 +4,6 @@ import { createRequire } from 'node:module'
 import { kvGet, kvSet, kvDelete, encrypt, decrypt, storageInfo } from './storage.js'
 import { handleCommand, WELCOME, DEFAULT_PREFIX } from './commands.js'
 import { LongCpStore as CpStore } from './cplong.js'
-import { E2ee } from './e2ee.js'
 
 const require = createRequire(import.meta.url)
 
@@ -45,11 +44,8 @@ const LOGIN_TIMEOUT_MS = Number(process.env.LOGIN_TIMEOUT_MS) || 90_000
 const COOKIE_PROBLEM = /not logged in|checkpoint|login[_ ]blocked|login approval|appstate|c_user/i
 
 export class Bot {
-  constructor({ loginFn, now = Date.now, e2ee } = {}) {
+  constructor({ loginFn, now = Date.now } = {}) {
     this.loginFn = loginFn || null // lazy: the real library is only loaded when needed
-    // encrypted (E2EE) chats run on a second connection; it is only started automatically for the real login
-    this.e2ee = e2ee || new E2ee({ getPrefix: () => this.prefix, run: (body, threadID) => this.runCommand(body, threadID), now })
-    this.e2eeAuto = !loginFn && !e2ee
     this.engine = null
     this.api = null
     this.ownID = null
@@ -124,11 +120,6 @@ export class Bot {
 
   // ── sending ─────────────────────────────────────────────────────────
   async send(threadID, text) {
-    if (this.e2ee.has(threadID)) {
-      // a remembered end-to-end encrypted chat: it can only be written through the E2EE connection
-      for (const part of chunk(text)) await this.e2ee.send(threadID, part)
-      return
-    }
     const api = this.api
     if (!api || this.state !== 'online') throw new Error('not connected to Facebook')
     for (const part of chunk(text)) {
@@ -239,7 +230,6 @@ export class Bot {
 
   async clearCookies() {
     await this.disconnect()
-    await this.e2ee.stop()
     await kvDelete('appstate')
     this.state = 'no-cookies'
     this.detail = ''
@@ -298,7 +288,6 @@ export class Bot {
     this.retries = 0
     console.log('[bot] connected to Facebook')
     this.#loadName(api)
-    if (this.e2eeAuto) this.e2ee.start(appState).catch(() => {})
 
     this.stopListening = api.listenMqtt((err, event) => {
       if (mySession !== this.session) return
@@ -364,11 +353,7 @@ export class Bot {
       if (this.seen.size > 500) this.seen.delete(this.seen.values().next().value)
     }
 
-    await this.runCommand(body, String(event.threadID))
-  }
-
-  // Runs one command typed in a chat (normal or E2EE). Answers go back through send(), which picks the right connection.
-  async runCommand(body, threadID) {
+    const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
     try {
       await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), cps: this.cps, prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })

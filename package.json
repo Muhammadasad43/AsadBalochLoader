@@ -8,13 +8,10 @@
     "start": "node src/index.js",
     "test": "node --test"
   },
-  "engines": {
-    "node": ">=22"
-  },
+  "engines": { "node": ">=20" },
   "dependencies": {
     "@dongdev/fca-unofficial": "^4.0.3",
-    "pg": "^8.13.0",
-    "meta-messenger.js": "^1.1.3"
+    "pg": "^8.13.0"
   },
   "license": "MIT"
 }
