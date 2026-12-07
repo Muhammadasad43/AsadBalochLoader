@@ -1,0 +1,215 @@
+// Facebook Messenger connection (via the unofficial fca library, logged in with cookies).
+
+import { createRequire } from 'node:module'
+import { kvGet, kvSet, kvDelete, encrypt, decrypt } from './storage.js'
+import { handleCommand } from './commands.js'
+import { WELCOME } from './commands.js'
+
+const require = createRequire(import.meta.url)
+
+function defaultLogin() {
+  const mod = require('@dongdev/fca-unofficial')
+  const fn = typeof mod === 'function' ? mod : mod.login || mod.default
+  if (typeof fn !== 'function') throw new Error('Could not find login() in @dongdev/fca-unofficial')
+  return fn
+}
+
+const chunk = (text, size = 4000) => {
+  const out = []
+  let rest = String(text)
+  while (rest.length > size) {
+    let cut = rest.lastIndexOf('\n', size)
+    if (cut < size / 2) cut = size
+    out.push(rest.slice(0, cut))
+    rest = rest.slice(cut).replace(/^\n/, '')
+  }
+  out.push(rest)
+  return out
+}
+
+const COOKIE_PROBLEM = /not logged in|checkpoint|login[_ ]blocked|login approval|appstate|c_user/i
+
+export class Bot {
+  constructor({ loginFn, now = Date.now } = {}) {
+    this.loginFn = loginFn || null // lazy: the real library is only loaded when needed
+    this.engine = null
+    this.api = null
+    this.ownID = null
+    this.state = 'no-cookies' // no-cookies | connecting | online | reconnecting | cookies-invalid
+    this.detail = ''
+    this.stopListening = null
+    this.retryTimer = null
+    this.retries = 0
+    this.session = 0 // bumps on every (re)connect so stale listeners can be ignored
+    this.seen = new Set()
+    this.saveTimer = null
+    this.now = now
+  }
+
+  status() {
+    return { state: this.state, detail: this.detail }
+  }
+
+  // ── sending ─────────────────────────────────────────────────────────
+  async send(threadID, text) {
+    const api = this.api
+    if (!api || this.state !== 'online') throw new Error('not connected to Facebook')
+    for (const part of chunk(text)) {
+      await new Promise((resolve, reject) => {
+        api.sendMessage(part, String(threadID), (err, info) => (err ? reject(err instanceof Error ? err : new Error(err.error || JSON.stringify(err))) : resolve(info)))
+      })
+    }
+  }
+
+  // ── life cycle ──────────────────────────────────────────────────────
+  async start() {
+    const enc = await kvGet('appstate')
+    if (!enc) {
+      this.state = 'no-cookies'
+      return
+    }
+    let appState
+    try {
+      appState = JSON.parse(decrypt(enc))
+    } catch {
+      this.state = 'cookies-invalid'
+      this.detail = 'Stored cookies cannot be decrypted (ENCRYPTION_KEY changed?). Paste them again.'
+      return
+    }
+    await this.connect(appState)
+  }
+
+  async useAppState(appState) {
+    await kvSet('appstate', encrypt(JSON.stringify(appState)))
+    this.retries = 0
+    await this.connect(appState)
+  }
+
+  async clearCookies() {
+    await this.disconnect()
+    await kvDelete('appstate')
+    this.state = 'no-cookies'
+    this.detail = ''
+  }
+
+  async disconnect() {
+    this.session++
+    clearTimeout(this.retryTimer)
+    clearInterval(this.saveTimer)
+    try {
+      if (typeof this.stopListening === 'function') this.stopListening()
+    } catch {}
+    this.stopListening = null
+    this.api = null
+    this.ownID = null
+  }
+
+  async connect(appState) {
+    await this.disconnect()
+    const mySession = this.session
+    this.state = this.retries ? 'reconnecting' : 'connecting'
+    this.detail = ''
+    let api
+    try {
+      const login = this.loginFn || defaultLogin()
+      api = await new Promise((resolve, reject) => {
+        login(
+          { appState },
+          { listenEvents: true, selfListen: true, logLevel: 'silent', autoMarkRead: false, autoMarkDelivery: false, online: false },
+          (err, a) => (err ? reject(err) : resolve(a))
+        )
+      })
+    } catch (e) {
+      if (mySession !== this.session) return
+      const msg = String(e?.error || e?.message || e)
+      console.log(`[bot] login failed: ${msg.slice(0, 200)}`)
+      if (COOKIE_PROBLEM.test(msg)) {
+        this.state = 'cookies-invalid'
+        this.detail = 'Facebook did not accept these cookies. Log in to Facebook, then paste fresh appstate.json.'
+        return
+      }
+      return this.#retryLater(appState, msg)
+    }
+    if (mySession !== this.session) return
+
+    this.api = api
+    this.ownID = String(api.getCurrentUserID())
+    this.state = 'online'
+    this.detail = ''
+    this.retries = 0
+    console.log('[bot] connected to Facebook')
+
+    this.stopListening = api.listenMqtt((err, event) => {
+      if (mySession !== this.session) return
+      if (err) return this.#onListenError(err, appState)
+      this.#onEvent(event).catch((e) => console.log(`[bot] event error: ${e?.message || e}`))
+    })
+
+    // keep the stored cookies fresh (Facebook rotates some of them)
+    this.#saveCookies(api)
+    this.saveTimer = setInterval(() => this.#saveCookies(api), 6 * 60 * 60 * 1000)
+    this.saveTimer.unref?.()
+
+    try {
+      await this.send(this.ownID, `${WELCOME}\n\nBot Connected Successfully ✅\n\nSend +Help in any chat to see the commands.`)
+    } catch (e) {
+      console.log(`[bot] could not send the connected message: ${e?.message || e}`)
+    }
+  }
+
+  #saveCookies(api) {
+    try {
+      const fresh = api.getAppState()
+      if (Array.isArray(fresh) && fresh.some((c) => c.key === 'c_user') && fresh.some((c) => c.key === 'xs')) {
+        kvSet('appstate', encrypt(JSON.stringify(fresh))).catch(() => {})
+      }
+    } catch {}
+  }
+
+  #onListenError(err, appState) {
+    const msg = String(err?.error || err?.message || err)
+    console.log(`[bot] listen error: ${msg.slice(0, 200)}`)
+    if (COOKIE_PROBLEM.test(msg)) {
+      this.disconnect()
+      this.state = 'cookies-invalid'
+      this.detail = 'Facebook logged this session out. Paste fresh appstate.json.'
+      return
+    }
+    this.#retryLater(appState, msg)
+  }
+
+  #retryLater(appState, why) {
+    this.disconnect().then(() => {
+      this.retries += 1
+      this.state = 'reconnecting'
+      this.detail = String(why).slice(0, 120)
+      const wait = Math.min(15_000 * 2 ** Math.min(this.retries - 1, 4), 5 * 60_000)
+      console.log(`[bot] reconnecting in ${Math.round(wait / 1000)}s`)
+      this.retryTimer = setTimeout(() => this.connect(appState).catch(() => {}), wait)
+    })
+  }
+
+  // ── incoming events ─────────────────────────────────────────────────
+  async #onEvent(event) {
+    if (!event || (event.type !== 'message' && event.type !== 'message_reply')) return
+    if (String(event.senderID) !== this.ownID) return // only YOU can give commands
+    const body = typeof event.body === 'string' ? event.body.trim() : ''
+    if (!body.startsWith('+')) return
+
+    const id = event.messageID
+    if (id) {
+      if (this.seen.has(id)) return
+      this.seen.add(id)
+      if (this.seen.size > 500) this.seen.delete(this.seen.values().next().value)
+    }
+
+    const threadID = String(event.threadID)
+    const reply = (t) => this.send(threadID, t)
+    try {
+      await handleCommand(body, { threadID, engine: this.engine, reply })
+    } catch (e) {
+      console.log(`[bot] command error: ${e?.message || e}`)
+      await reply('⚠️ Something went wrong with that command.').catch(() => {})
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "asad-baloch-loader",
+  "version": "1.0.0",
+  "description": "LowfixBaloch Nexus - Facebook Messenger automation bot (+Convo, +Scheduler, +ChatGPT) with a cookie-upload web page",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@dongdev/fca-unofficial": "^4.0.3",
+    "pg": "^8.13.0"
+  },
+  "license": "MIT"
+}

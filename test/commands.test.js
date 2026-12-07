@@ -1,0 +1,106 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+process.env.MIN_DELAY_MS = '1000'
+const { parseConvoArgs, parseSchedulerArgs, handleCommand, HELP } = await import('../src/commands.js')
+
+const NOW = Date.UTC(2026, 11, 7, 5, 0) // 10:00 PKT
+const pkt = (y, mo, d, h, mi) => Date.UTC(y, mo - 1, d, h, mi) - 5 * 3600 * 1000
+
+test('convo: full form from the spec', () => {
+  const p = parseConvoArgs('18393838383847 "Hello mic testing! " 5s 3:26PM', NOW)
+  assert.deepEqual([p.target, p.text, p.delayMs, p.startAt], ['18393838383847', 'Hello mic testing!', 5000, pkt(2026, 12, 7, 15, 26)])
+})
+test('convo: no ID -> this chat, no time -> now', () => {
+  const p = parseConvoArgs('"Hi there" 2min', NOW)
+  assert.equal(p.target, null); assert.equal(p.startAt, NOW); assert.equal(p.immediate, true); assert.equal(p.delayMs, 120000)
+})
+test('convo: unit spellings', () => {
+  for (const [u, ms] of [['5minutes', 300000], ['5 minute', 300000], ['5m', 300000], ['5seconds', 5000], ['1000ms', 1000], ['1 millisecond', undefined]]) {
+    const p = parseConvoArgs(`"x" ${u}`, NOW)
+    if (ms) assert.equal(p.delayMs, ms, u); else assert.ok(p.error, u + ' is under the minimum')
+  }
+})
+test('convo: date and 13:01PM', () => {
+  assert.equal(parseConvoArgs('"x" 5s 13:01PM', NOW).startAt, pkt(2026, 12, 7, 13, 1))
+  assert.equal(parseConvoArgs('"x" 5s 5:30PM 30-Dec', NOW).startAt, pkt(2026, 12, 30, 17, 30))
+  assert.equal(parseConvoArgs('"x" 5s [5:30PM 30-Dec]', NOW).startAt, pkt(2026, 12, 30, 17, 30))
+})
+test('convo: errors', () => {
+  assert.ok(parseConvoArgs('Hello 5s', NOW).error)
+  assert.ok(parseConvoArgs('"x"', NOW).error)
+  assert.ok(parseConvoArgs('"x" 5', NOW).error)
+  assert.ok(parseConvoArgs('"x" 5parsecs', NOW).error)
+  assert.ok(parseConvoArgs('"x" 500ms', NOW).error) // below 1s minimum
+  assert.ok(parseConvoArgs('"+Help" 5s', NOW).error) // would trigger the bot itself
+  assert.ok(parseConvoArgs('"x" 5s 9:00AM 1-Jan-2020', NOW).error) // past
+})
+test('scheduler', () => {
+  const p = parseSchedulerArgs('1234567890 "Good morning" 7:30AM 30-Dec', NOW)
+  assert.deepEqual([p.target, p.text, p.at], ['1234567890', 'Good morning', pkt(2026, 12, 30, 7, 30)])
+  assert.equal(parseSchedulerArgs('"Hi" 3:26PM', NOW).target, null)
+  assert.ok(parseSchedulerArgs('"Hi"', NOW).error)
+  assert.ok(parseSchedulerArgs('"Hi" 9:00AM 1-Jan-2020', NOW).error)
+})
+
+function fakeEngine() {
+  const calls = []
+  const rec = (n, v) => async (...a) => (calls.push([n, ...a]), v ?? [])
+  return {
+    calls,
+    addConvo: async (j) => (calls.push(['addConvo', j]), { job: { id: 1, ...j, thread: j.thread } }),
+    addSchedule: async (j) => (calls.push(['addSchedule', j]), { job: { id: 2, ...j } }),
+    stopConvo: async (w) => (calls.push(['stopConvo', w]), w === '9' ? [] : [{ id: Number(w) || 1, sent: 3 }]),
+    stopSchedule: async (w) => (calls.push(['stopSchedule', w]), [{ id: Number(w) || 1 }]),
+    convoStatus: () => 'CONVO-STATUS', scheduleStatus: () => 'SCHED-STATUS',
+  }
+}
+async function run(text, thread = 'T1') {
+  const engine = fakeEngine(); const out = []
+  const handled = await handleCommand(text, { threadID: thread, engine, reply: async (t) => out.push(t), nowMs: NOW })
+  return { engine, out, handled }
+}
+
+test('handler: help has the welcome line on top', async () => {
+  const { out } = await run('+Help')
+  assert.ok(out[0].startsWith('Welcome to LowfixBaloch Nexus Bot'))
+  assert.equal(out[0], HELP)
+})
+test('handler: convo without ID starts in the chat the command was typed in', async () => {
+  const { engine, out } = await run('+Convo "Hello" 5s', 'GROUP42')
+  assert.equal(engine.calls[0][1].thread, 'GROUP42'); assert.match(out[0], /Convo 1 started/)
+})
+test('handler: convo with an ID', async () => {
+  const { engine } = await run('+Convo 18393838383847 "Hello" 5s 3:26PM', 'T1')
+  assert.equal(engine.calls[0][1].thread, '18393838383847')
+})
+test('handler: stop / status variants', async () => {
+  for (const t of ['+Stop Convo1', '+Stop Convo 1', '+StopConvo1', '+stop convo1']) {
+    const { engine } = await run(t); assert.deepEqual(engine.calls[0], ['stopConvo', '1'], t)
+  }
+  assert.deepEqual((await run('+Stop Convo all')).engine.calls[0], ['stopConvo', 'all'])
+  assert.match((await run('+Stop Convo9')).out[0], /No running Convo 9/)
+  assert.deepEqual((await run('+Stop Scheduler2')).engine.calls[0], ['stopSchedule', '2'])
+  assert.equal((await run('+Convo Status')).out[0], 'CONVO-STATUS')
+  assert.equal((await run('+ConvoStatus')).out[0], 'CONVO-STATUS')
+  assert.equal((await run('+Scheduler Status')).out[0], 'SCHED-STATUS')
+})
+test('handler: scheduler uses the current chat', async () => {
+  const { engine, out } = await run('+Scheduler "Good morning" 7:30AM 30-Dec', 'INBOX7')
+  assert.equal(engine.calls[0][1].thread, 'INBOX7'); assert.match(out[0], /Scheduler 2 set/)
+})
+test('handler: normal chat and unknown commands are ignored', async () => {
+  assert.equal((await run('hello +Convo')).handled, false)
+  assert.equal((await run('+1 pls')).handled, false)
+})
+test('handler: chatgpt without a key and with a mocked API', async () => {
+  delete process.env.OPENAI_API_KEY
+  assert.match((await run('+ChatGPT hi')).out[0], /OPENAI_API_KEY/)
+  process.env.OPENAI_API_KEY = 'test'
+  const real = globalThis.fetch
+  globalThis.fetch = async (url, init) => ({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'Tokyo' } }] }), _u: url, _b: init.body })
+  try {
+    const r = await run('+ChatGPT capital of Japan?', 'CHAT1')
+    assert.equal(r.out[0], 'Tokyo')
+    assert.match((await run('+ChatGPT reset', 'CHAT1')).out[0], /cleared/)
+  } finally { globalThis.fetch = real }
+})
