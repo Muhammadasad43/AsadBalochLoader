@@ -1,9 +1,9 @@
 // Facebook Messenger connection (via the unofficial fca library, logged in with cookies).
 
 import { createRequire } from 'node:module'
-import { kvGet, kvSet, kvDelete, encrypt, decrypt } from './storage.js'
+import { kvGet, kvSet, kvDelete, encrypt, decrypt, storageInfo } from './storage.js'
 import { handleCommand, WELCOME, DEFAULT_PREFIX } from './commands.js'
-import { CpStore } from './cps.js'
+import { LongCpStore as CpStore } from './cplong.js'
 
 const require = createRequire(import.meta.url)
 
@@ -14,7 +14,11 @@ function defaultLogin() {
   return fn
 }
 
-const chunk = (text, size = 4000) => {
+// Facebook's limit per message is much higher, but one send of ~4000 characters is the safe default.
+// Raise it with the MESSAGE_CHUNK env var (up to 19000) if you want long saved texts sent as ONE message.
+const CHUNK_SIZE = Math.min(Math.max(Number(process.env.MESSAGE_CHUNK) || 4000, 500), 19000)
+
+const chunk = (text, size = CHUNK_SIZE) => {
   const out = []
   let rest = String(text)
   while (rest.length > size) {
@@ -28,6 +32,12 @@ const chunk = (text, size = 4000) => {
   out.push(rest)
   return out
 }
+
+// shown after "Bot Connected" while the database is unreachable
+const dbNotice = () =>
+  storageInfo().mode === 'memory'
+    ? '\n\n⚠️ The database is not reachable right now. The bot keeps working from memory (convos, schedules, saved messages and settings), but changes are only kept until the next restart. I keep retrying.'
+    : ''
 
 const LOGIN_TIMEOUT_MS = Number(process.env.LOGIN_TIMEOUT_MS) || 90_000
 
@@ -58,6 +68,13 @@ export class Bot {
 
   status() {
     return { state: this.state, detail: this.detail, name: this.name }
+  }
+
+  // Message yourself (your own inbox). Never throws.
+  async notifyOwner(text) {
+    try {
+      if (this.ownID) await this.send(this.ownID, text)
+    } catch {}
   }
 
   // The name of one chat (group name, or the person's name for a 1-to-1 chat). '' when it cannot be found.
@@ -284,7 +301,7 @@ export class Bot {
     this.saveTimer.unref?.()
 
     try {
-      await this.send(this.ownID, `${WELCOME}\n\nBot Connected Successfully ✅\nCurrent Prefix:     ${this.prefix}\n\nSend ${this.prefix}Help in any chat to see the commands.`)
+      await this.send(this.ownID, `${WELCOME}\n\nBot Connected Successfully ✅\nCurrent Prefix:     ${this.prefix}\n\nSend ${this.prefix}Help in any chat to see the commands.${dbNotice()}`)
     } catch (e) {
       console.log(`[bot] could not send the connected message: ${e?.message || e}`)
     }

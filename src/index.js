@@ -1,5 +1,5 @@
 // LowfixBaloch Nexus — entry point.
-import { initStorage } from './storage.js'
+import { initStorage, onStorageChange } from './storage.js'
 import { Bot } from './bot.js'
 import { JobEngine } from './jobs.js'
 import { createServer } from './server.js'
@@ -12,6 +12,15 @@ await initStorage()
 const bot = new Bot()
 const engine = new JobEngine({ send: (thread, text) => bot.send(thread, text) })
 bot.engine = engine
+
+// tell the owner (in their own Messenger inbox) when the database is lost or comes back
+onStorageChange(({ mode, reason }) => {
+  if (mode === 'memory') {
+    bot.notifyOwner(`⚠️ The database is not reachable (${reason}). The bot keeps running from memory: convos, schedules, saved messages and settings still work, but changes are only kept until the next restart. I keep retrying the database.`)
+  } else if (mode === 'database') {
+    bot.notifyOwner('✅ The database is back. Everything saved while it was down has been written to it.')
+  }
+})
 
 const server = createServer(bot)
 server.listen(PORT, '0.0.0.0', () => console.log(`[server] LowfixBaloch Nexus listening on ${PORT}`))

@@ -15,7 +15,7 @@ import { parseDelay, parseWhen, formatDelay, formatWhen } from './time.js'
 import { MIN_DELAY_MS, MAX_DELAY_MS } from './jobs.js'
 import { askChatGPT, resetChat } from './chatgpt.js'
 import { bold } from './format.js'
-import { checkText } from './cps.js'
+import { checkTextLong as checkText, CP_MAX_CHARS } from './cplong.js'
 
 export const WELCOME = 'Welcome to LowfixBaloch Nexus Bot'
 
@@ -120,7 +120,7 @@ function takeTargetAndMessage(rest, prefix = '+', lookup) {
   if (last <= 0) return { error: 'Close the message with a quote mark.' }
   const text = r.slice(1, last).trim()
   if (!text) return { error: 'The message is empty.' }
-  if (text.length > 4000) return { error: 'The message is too long (max 4000 characters).' }
+  if (text.length > CP_MAX_CHARS) return { error: `The message is too long (max ${CP_MAX_CHARS} characters).` }
   if (text.trimStart().startsWith(prefix)) return { error: `The message cannot start with "${prefix}" (it would be read as a command).` }
   return { target, text, after: r.slice(last + 1).trim() }
 }
@@ -171,6 +171,9 @@ const oneLine = (t, n) => {
   return x.length > n ? x.slice(0, n) + '…' : x
 }
 
+// a saved text longer than the limit is cut automatically: say how much was kept
+const trimNote = (r) => (r?.trimmed ? `\n\n⚠️ The text was longer than the limit, so I kept the first ${r.trimmed.kept} characters and cut ${r.trimmed.cut}.` : '')
+
 async function runCp(T, { cps, reply, P }) {
   let m
   try {
@@ -187,11 +190,11 @@ async function runCp(T, { cps, reply, P }) {
     }
     if ((m = T.match(new RegExp(`^\\+\\s*cp\\s*save\\s+${CPNAME}\\s*>\\s*([\\s\\S]*)$`, 'iu')))) {
       const r = await cps.save(m[1], m[2], P)
-      return void (await reply(r.error ? `⚠️ ${r.error}` : `✅ ${bold('Saved')} ${r.item.name} (${r.item.text.length} characters)\n\nUse it: ${P}Convo ${r.item.name} 5s`))
+      return void (await reply(r.error ? `⚠️ ${r.error}` : `✅ ${bold('Saved')} ${r.item.name} (${r.item.text.length} characters)${trimNote(r)}\n\nUse it: ${P}Convo ${r.item.name} 5s`))
     }
     if ((m = T.match(new RegExp(`^\\+\\s*cp\\s*edit\\s+${CPNAME}\\s*>\\s*([\\s\\S]*)$`, 'iu')))) {
       const r = await cps.edit(m[1], m[2], P)
-      return void (await reply(r.error ? `⚠️ ${r.error}` : `✏️ ${bold('Updated')} ${r.item.name} (${r.item.text.length} characters)`))
+      return void (await reply(r.error ? `⚠️ ${r.error}` : `✏️ ${bold('Updated')} ${r.item.name} (${r.item.text.length} characters)${trimNote(r)}`))
     }
   } catch (e) {
     return void (await reply(`⚠️ Could not use your saved messages: ${String(e?.message || e).slice(0, 120)}`))
