@@ -14,35 +14,42 @@
     <h1 id="title" aria-label="LowfixBaloch Nexus">LowfixBaloch Nexus</h1>
     <p class="tag">Messenger automation · Convo · Scheduler · ChatGPT</p>
 
-    <section class="card" id="connectCard">
+    <!-- shown first: nothing else is visible until the admin password is accepted -->
+    <section class="card" id="loginCard">
+      <h2>Admin login</h2>
+      <form id="loginForm">
+        <label class="box">
+          <span class="label">Admin password</span>
+          <input id="password" type="password" autocomplete="current-password" placeholder="ADMIN_PASSWORD" required>
+        </label>
+        <div class="row"><button id="unlock" class="btn" type="submit">Unlock</button></div>
+      </form>
+      <p class="msg" id="loginMsg" role="status"></p>
+    </section>
+
+    <section class="card" id="panel" hidden>
       <div class="row between">
-        <h2>Connect your account</h2>
+        <h2>Account</h2>
         <span class="pill" id="pill" data-state="loading">checking…</span>
       </div>
+      <p class="who" id="who">Account</p>
 
       <label class="box">
-        <span class="label">Paste your Appstate.json</span>
+        <span class="label">Appstate.json</span>
         <textarea id="appstate" rows="2" spellcheck="false" autocomplete="off" autocapitalize="off"
           placeholder='[ { "key": "c_user", "value": "…" }, … ]'></textarea>
-        <span class="hint" id="count">The box grows as you paste.</span>
-      </label>
-
-      <label class="box">
-        <span class="label">Admin password</span>
-        <input id="password" type="password" autocomplete="current-password" placeholder="The ADMIN_PASSWORD you set on Render">
+        <span class="hint" id="count"></span>
       </label>
 
       <div class="row">
         <button id="connect" class="btn">Save &amp; Connect</button>
         <button id="disconnect" class="btn ghost" type="button">Delete cookies</button>
+        <button id="lock" class="btn ghost calm" type="button">Lock</button>
       </div>
-
       <p class="msg" id="msg" role="status"></p>
-      <p class="fine">🔒 Cookies are encrypted (AES-256) before they are stored and are never shown again.
-        When the bot connects, it messages your own Facebook inbox: <b>Bot Connected Successfully ✅</b></p>
     </section>
 
-    <p class="foot">Send <b>+Help</b> in any Messenger chat to see the commands.</p>
+    <p class="foot">Send <b>+Help</b> in any Messenger chat for the commands.</p>
   </main>
 
   <script src="/assets/app.js"></script>

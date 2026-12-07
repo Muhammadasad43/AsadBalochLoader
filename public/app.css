@@ -66,3 +66,9 @@ input { font-family: inherit; font-size: 1rem; }
 .fine { margin: 12px 0 0; font-size: .75rem; color: var(--muted); line-height: 1.5; }
 .foot { text-align: center; color: var(--muted); margin-top: 22px; font-size: .85rem; }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: .01ms !important; animation-delay: 0ms !important; } h1 .ch { opacity: 1; transform: none; } }
+
+/* ── login gate + account panel ── */
+[hidden] { display: none !important; }
+.who { margin: 0 0 4px; font-size: 1rem; font-weight: 600; color: var(--green); word-break: break-word; }
+.btn.ghost.calm { color: var(--muted); border-color: var(--line); }
+.btn.ghost.calm:hover { box-shadow: 0 6px 24px rgba(57,255,136,.15); }

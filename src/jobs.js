@@ -2,6 +2,7 @@
 
 import { kvGet, kvSet } from './storage.js'
 import { formatDelay, formatWhen } from './time.js'
+import { bold } from './format.js'
 
 const envNum = (name, dflt) => {
   const n = Number(process.env[name])
@@ -193,14 +194,17 @@ export class JobEngine {
   }
 
   // ── status text ─────────────────────────────────────────────────────
-  convoStatus() {
+  // names: { threadID: "chat name" } (looked up by the caller)
+  convoStatus(names = {}) {
     if (!this.convos.size) return 'No convos running.'
     return [...this.convos.values()]
       .sort((a, b) => a.id - b.id)
       .map((c) => {
         const waiting = c.startAt > Date.now()
         return (
-          `Convo ${c.id}: GroupID: ${c.thread} Message: ${preview(c.text)}\n` +
+          `${bold(`Convo ${c.id}`)}\n` +
+          `${chatLines(c.thread, names)}\n` +
+          `Message: ${preview(c.text)}\n` +
           `Delay: ${formatDelay(c.delayMs)}\n` +
           `Time: ${formatWhen(c.startAt)}\n` +
           `Status: ${waiting ? 'waiting to start' : `running • ${c.sent} sent`}${c.failSince ? ' • ⚠️ retrying' : ''}`
@@ -209,11 +213,11 @@ export class JobEngine {
       .join('\n\n')
   }
 
-  scheduleStatus() {
+  scheduleStatus(names = {}) {
     if (!this.schedules.size) return 'No scheduled messages.'
     return [...this.schedules.values()]
       .sort((a, b) => a.id - b.id)
-      .map((s) => `Scheduler ${s.id}: GroupID: ${s.thread} Message: ${preview(s.text)}\nTime: ${formatWhen(s.at)}`)
+      .map((s) => `${bold(`Scheduler ${s.id}`)}\n${chatLines(s.thread, names)}\nMessage: ${preview(s.text)}\nTime: ${formatWhen(s.at)}`)
       .join('\n\n')
   }
 
@@ -223,4 +227,5 @@ export class JobEngine {
   }
 }
 
+const chatLines = (id, names) => `Chat: ${names?.[id] || '(name unavailable)'}\nID: ${id}`
 const preview = (t) => (t.length > 60 ? t.slice(0, 60) + '…' : t)

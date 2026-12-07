@@ -13,35 +13,43 @@
 import { parseDelay, parseWhen, formatDelay, formatWhen } from './time.js'
 import { MIN_DELAY_MS, MAX_DELAY_MS } from './jobs.js'
 import { askChatGPT, resetChat } from './chatgpt.js'
+import { bold } from './format.js'
 
 export const WELCOME = 'Welcome to LowfixBaloch Nexus Bot'
 
 export const DEFAULT_PREFIX = '+'
 
 export function helpText(p = DEFAULT_PREFIX) {
-  return (
-    `${WELCOME}\n` +
-    `Current Prefix:     ${p}\n\n` +
-    `📌 Commands (work in any chat or group; not case sensitive)\n\n` +
-    `🔁 ${p}Convo [ID] "message" <delay> [time]\n` +
-    `   e.g. ${p}Convo 18393838383847 "Hello mic testing!" 5s 3:26PM\n` +
-    `   No ID = this chat. No time = start now.\n` +
-    `   ${p}Convo Status · ${p}Stop Convo1 · ${p}Stop Convo all\n\n` +
-    `⏰ ${p}Scheduler [ID] "message" <time>\n` +
-    `   e.g. ${p}Scheduler "Good morning" 7:30AM 30-Dec\n` +
-    `   ${p}Scheduler Status · ${p}Stop Scheduler1 · ${p}Stop Scheduler all\n\n` +
-    `🤖 ${p}ChatGPT <question>   (${p}ChatGPT reset starts a new chat)\n\n` +
-    `👥 ${p}TakeGroupID\n` +
-    `   Lists all groups you are in: name, member count and group ID.\n\n` +
-    `💬 ${p}TakeInboxID\n` +
-    `   Lists the people you chat with and their thread IDs.\n` +
-    `   Use an ID in ${p}Convo / ${p}Scheduler to start a convo there.\n\n` +
-    `🔣 ${p}ChangePrefix <new prefix>\n` +
-    `   e.g. ${p}ChangePrefix .   → commands now start with a dot.\n` +
-    `   Any symbol, digit or emoji works (1-3 characters), but no English letters or spaces.\n\n` +
-    `Delay units: ms, s/sec/seconds, m/min/minutes, h/hours.\n` +
-    `Times are Pakistan time (PKT). 13:01 and 1:01PM both work.`
-  )
+  return [
+    bold('LowfixBaloch Nexus Bot'),
+    `Prefix: ${p}`,
+    '',
+    `🔁 ${bold('Convo')}`,
+    `${p}Convo [ID] "message" <delay> [time]`,
+    `${p}Convo Status`,
+    `${p}Stop Convo1 · ${p}Stop Convo all`,
+    '',
+    `⏰ ${bold('Scheduler')}`,
+    `${p}Scheduler [ID] "message" <time>`,
+    `${p}Scheduler Status`,
+    `${p}Stop Scheduler1 · ${p}Stop Scheduler all`,
+    '',
+    `🆔 ${bold('IDs')}`,
+    `${p}TakeGroupID`,
+    `${p}TakeInboxID`,
+    '',
+    `🤖 ${bold('ChatGPT')}`,
+    `${p}ChatGPT <question>`,
+    `${p}ChatGPT reset`,
+    '',
+    `⚙️ ${bold('Settings')}`,
+    `${p}ChangePrefix <symbol>`,
+    '',
+    `🕒 ${bold('Formats')}`,
+    'Delay: 5s · 2min · 1h',
+    'Time: 3:26PM · 3:26PM 30-Dec (PKT)',
+    '[ ] = optional',
+  ].join('\n')
 }
 
 export const HELP = helpText(DEFAULT_PREFIX)
@@ -66,14 +74,14 @@ export function formatGroups(threads, p = '+') {
     const n = g.memberCount
     return `${i + 1}. ${cleanName(g.name) || '(unnamed group)'}\n   👤 Members: ${n ?? '?'}\n   🆔 ${g.threadID}`
   })
-  return `👥 Your groups (${groups.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: ${p}Convo <ID> "message" 5s`
+  return `👥 ${bold('Your groups')} (${groups.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: ${p}Convo <ID> "message" 5s`
 }
 
 export function formatInbox(threads, p = '+') {
   const people = threads.filter((t) => !t.isGroup)
   if (!people.length) return '💬 No personal chats could be loaded.'
   const lines = people.map((p, i) => `${i + 1}. ${cleanName(p.name) || '(unknown person)'}\n   🆔 ${p.threadID}`)
-  return `💬 Your inbox (${people.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: ${p}Convo <ID> "message" 5s`
+  return `💬 ${bold('Your inbox')} (${people.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: ${p}Convo <ID> "message" 5s`
 }
 
 const Q = '["“”„]'
@@ -136,7 +144,23 @@ export function parseSchedulerArgs(rest, nowMs = Date.now(), prefix = '+') {
 const shiftNote = (shifted) => (shifted ? ' (tomorrow, because that time has passed today)' : '')
 
 // text: the full message. threadID: the chat it was typed in. reply(text) answers in that chat.
-export async function handleCommand(text, { threadID, engine, reply, listThreads, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
+// Looks up the chat name of every chat a job runs in: { threadID: name }
+async function namesFor(jobs, getName) {
+  const ids = [...new Set([...(jobs?.values?.() ?? [])].map((j) => j.thread))]
+  const out = {}
+  if (!getName || !ids.length) return out
+  await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const n = cleanName(await getName(id))
+        if (n) out[id] = n
+      } catch {}
+    })
+  )
+  return out
+}
+
+export async function handleCommand(text, { threadID, engine, reply, listThreads, threadName, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
   const P = prefix
   const raw = text.trim()
   if (!raw.startsWith(P)) return false
@@ -155,7 +179,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     } catch (e) {
       return await reply(`⚠️ Could not save the new prefix: ${String(e?.message || e).slice(0, 120)}`), true
     }
-    await reply(`✅ Prefix changed to: ${v.prefix}\n\nFrom now on start commands with ${v.prefix} (e.g. ${v.prefix}Help, ${v.prefix}ChangePrefix ${P}).`)
+    await reply(`✅ ${bold('Prefix changed')} to: ${v.prefix}\n\nFrom now on start commands with ${v.prefix} (e.g. ${v.prefix}Help, ${v.prefix}ChangePrefix ${P}).`)
   } else if (/^\+\s*take\s*group\s*ids?\s*$/i.test(T) || /^\+\s*take\s*inbox\s*ids?\s*$/i.test(T)) {
     const wantGroups = /group/i.test(T)
     if (!listThreads) return await reply('⚠️ Chat list is not available right now.'), true
@@ -167,17 +191,17 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     }
     await reply(wantGroups ? formatGroups(threads, P) : formatInbox(threads, P))
   } else if (/^\+\s*convo\s*status\s*$/i.test(T)) {
-    await reply(engine.convoStatus())
+    await reply(engine.convoStatus(await namesFor(engine.convos, threadName)))
   } else if (/^\+\s*scheduler\s*status\s*$/i.test(T)) {
-    await reply(engine.scheduleStatus())
+    await reply(engine.scheduleStatus(await namesFor(engine.schedules, threadName)))
   } else if ((m = T.match(/^\+\s*stop\s*convo\s*#?\s*(\d+|all)?\s*$/i))) {
     if (!m[1]) return await reply(`Say which one: ${P}Stop Convo1 (see ${P}Convo Status), or ${P}Stop Convo all.`), true
     const gone = await engine.stopConvo(m[1].toLowerCase())
-    await reply(gone.length ? `🛑 Stopped ${gone.map((c) => `Convo ${c.id} (${c.sent} sent)`).join(', ')}.` : `No running Convo ${m[1]}.`)
+    await reply(gone.length ? `🛑 ${bold('Stopped')} ${gone.map((c) => `Convo ${c.id} (${c.sent} sent)`).join(', ')}.` : `No running Convo ${m[1]}.`)
   } else if ((m = T.match(/^\+\s*stop\s*scheduler\s*#?\s*(\d+|all)?\s*$/i))) {
     if (!m[1]) return await reply(`Say which one: ${P}Stop Scheduler1 (see ${P}Scheduler Status), or ${P}Stop Scheduler all.`), true
     const gone = await engine.stopSchedule(m[1].toLowerCase())
-    await reply(gone.length ? `🛑 Cancelled ${gone.map((s) => `Scheduler ${s.id}`).join(', ')}.` : `No scheduled Scheduler ${m[1]}.`)
+    await reply(gone.length ? `🛑 ${bold('Cancelled')} ${gone.map((s) => `Scheduler ${s.id}`).join(', ')}.` : `No scheduled Scheduler ${m[1]}.`)
   } else if (/^\+\s*convo\b/i.test(T)) {
     const rest = T.replace(/^\+\s*convo/i, '').trim()
     if (!rest || /^help$/i.test(rest)) return await reply(helpText(P)), true
@@ -187,7 +211,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
-      `✅ Convo ${j.id} started\nGroupID: ${j.thread}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\nDelay: ${formatDelay(j.delayMs)}\n` +
+      `✅ ${bold(`Convo ${j.id} started`)}\nGroupID: ${j.thread}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\nDelay: ${formatDelay(j.delayMs)}\n` +
         `Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n\nStop it with ${P}Stop Convo${j.id}`
     )
   } else if (/^\+\s*scheduler\b/i.test(T)) {
@@ -199,7 +223,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
-      `✅ Scheduler ${j.id} set\nGroupID: ${j.thread}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
+      `✅ ${bold(`Scheduler ${j.id} set`)}\nGroupID: ${j.thread}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
         `Time: ${formatWhen(j.at, nowMs)}${shiftNote(p.shifted)}\n\nCancel it with ${P}Stop Scheduler${j.id}`
     )
   } else if (/^\+\s*chatgpt\b/i.test(T)) {
@@ -207,7 +231,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (!q) return await reply(`Ask something, e.g. ${P}ChatGPT what is the capital of Japan?`), true
     if (/^(reset|clear|new)$/i.test(q)) {
       resetChat(threadID)
-      return await reply('🧹 ChatGPT memory for this chat is cleared.'), true
+      return await reply(`🧹 ${bold('ChatGPT')} memory for this chat is cleared.`), true
     }
     const r = await askChatGPT(threadID, q)
     await reply(r.error ? `⚠️ ${r.error}` : r.answer)

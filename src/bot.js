@@ -19,6 +19,8 @@ const chunk = (text, size = 4000) => {
   while (rest.length > size) {
     let cut = rest.lastIndexOf('\n', size)
     if (cut < size / 2) cut = size
+    const prev = rest.charCodeAt(cut - 1)
+    if (prev >= 0xd800 && prev <= 0xdbff) cut-- // never split an emoji / bold letter in two
     out.push(rest.slice(0, cut))
     rest = rest.slice(cut).replace(/^\n/, '')
   }
@@ -46,12 +48,55 @@ export class Bot {
     this.saveTimer = null
     this.now = now
     this.prefix = DEFAULT_PREFIX
+    this.name = '' // display name of the connected Facebook account (shown on the dashboard)
+    this.nameCache = new Map() // threadID -> { name, at }
     this.watchdogTimer = null
     this.stateSeen = { state: null, since: now() }
   }
 
   status() {
-    return { state: this.state, detail: this.detail }
+    return { state: this.state, detail: this.detail, name: this.name }
+  }
+
+  // The name of one chat (group name, or the person's name for a 1-to-1 chat). '' when it cannot be found.
+  async threadName(threadID) {
+    const id = String(threadID)
+    const hit = this.nameCache.get(id)
+    if (hit && this.now() - hit.at < 60 * 60 * 1000) return hit.name
+    const api = this.api
+    if (!api || this.state !== 'online') return ''
+    const ask = (fn) => Promise.race([new Promise((res, rej) => fn((err, v) => (err ? rej(err) : res(v)))), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 12_000).unref?.())])
+    let name = ''
+    try {
+      if (typeof api.getThreadInfo === 'function') {
+        const info = await ask((cb) => api.getThreadInfo(id, cb))
+        name = String(info?.name || info?.threadName || '').trim()
+        const users = Array.isArray(info?.userInfo) ? info.userInfo : []
+        const others = users.filter((u) => String(u.id) !== this.ownID)
+        if (!name && info?.isGroup !== true && others.length) name = others[0].name || ''
+        if (!name && others.length) name = others.slice(0, 3).map((u) => u.firstName || u.name).filter(Boolean).join(', ')
+      }
+    } catch {}
+    if (!name && typeof api.getUserInfo === 'function') {
+      try {
+        const u = await ask((cb) => api.getUserInfo(id, cb))
+        name = String(u?.[id]?.name || '').trim()
+      } catch {}
+    }
+    if (name) this.nameCache.set(id, { name, at: this.now() })
+    return name
+  }
+
+  // Display name of the logged-in account (best effort, for the dashboard).
+  #loadName(api) {
+    const uid = this.ownID
+    if (!uid || typeof api.getUserInfo !== 'function') return
+    new Promise((res, rej) => api.getUserInfo(uid, (err, info) => (err ? rej(err) : res(info))))
+      .then((info) => {
+        const n = String(info?.[uid]?.name || '').trim()
+        if (n && api === this.api) this.name = n
+      })
+      .catch(() => {})
   }
 
   // ── sending ─────────────────────────────────────────────────────────
@@ -95,6 +140,7 @@ export class Bot {
             name = other?.name
           }
           byId.set(String(t.threadID), { threadID: String(t.threadID), name: name || '', isGroup, memberCount: ids.length || undefined })
+          if (name) this.nameCache.set(String(t.threadID), { name: String(name).trim(), at: this.now() })
         }
         const last = list[list.length - 1]
         if (!last?.timestamp || list.length < 2) break
@@ -168,6 +214,7 @@ export class Bot {
     await kvDelete('appstate')
     this.state = 'no-cookies'
     this.detail = ''
+    this.name = ''
   }
 
   async disconnect() {
@@ -221,6 +268,7 @@ export class Bot {
     this.detail = ''
     this.retries = 0
     console.log('[bot] connected to Facebook')
+    this.#loadName(api)
 
     this.stopListening = api.listenMqtt((err, event) => {
       if (mySession !== this.session) return
@@ -289,7 +337,7 @@ export class Bot {
     const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
     try {
-      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
+      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
     } catch (e) {
       console.log(`[bot] command error: ${e?.message || e}`)
       await reply('⚠️ Something went wrong with that command.').catch(() => {})

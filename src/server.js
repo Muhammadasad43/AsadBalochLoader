@@ -91,12 +91,12 @@ export function createServer(bot) {
         res.writeHead(200, { ...HEADERS, 'content-type': type })
         return res.end(fs.readFileSync(path.join(PUBLIC, file)))
       }
+      // Public: shows nothing about the bot or the account. Everything else needs the admin password.
       if (req.method === 'GET' && url === '/api/status') {
-        const s = bot.status()
-        return json(res, 200, { state: s.state, detail: s.detail, locked: !process.env.ADMIN_PASSWORD })
+        return json(res, 200, { locked: !process.env.ADMIN_PASSWORD })
       }
 
-      if (req.method === 'POST' && (url === '/api/appstate' || url === '/api/disconnect')) {
+      if (req.method === 'POST' && (url === '/api/session' || url === '/api/appstate' || url === '/api/disconnect')) {
         if (!process.env.ADMIN_PASSWORD) return json(res, 503, { ok: false, error: 'The server has no ADMIN_PASSWORD yet. Set it in Render, then try again.' })
         if (blocked(ip)) return json(res, 429, { ok: false, error: 'Too many wrong passwords. Wait 10 minutes.' })
         let body
@@ -109,15 +109,20 @@ export function createServer(bot) {
           noteFail(ip)
           return json(res, 401, { ok: false, error: 'Wrong password.' })
         }
+        if (url === '/api/session') {
+          const s = bot.status()
+          return json(res, 200, { ok: true, state: s.state, detail: s.detail, name: s.name })
+        }
         if (url === '/api/disconnect') {
           await bot.clearCookies()
-          return json(res, 200, { ok: true, message: 'Cookies deleted. The bot is disconnected.' })
+          return json(res, 200, { ok: true, state: 'no-cookies', name: '', message: 'Cookies deleted. The bot is disconnected.' })
         }
         const n = normalizeAppState(body.appstate)
         if (n.error) return json(res, 400, { ok: false, error: n.error })
         await bot.useAppState(n.appState)
         const s = bot.status()
-        return json(res, 200, { ok: true, state: s.state, message: s.state === 'online' ? 'Connected. Check your Messenger.' : 'Cookies saved. Connecting…' })
+        if (s.state === 'cookies-invalid') return json(res, 200, { ok: false, state: s.state, name: s.name, error: s.detail || 'Facebook did not accept these cookies.' })
+        return json(res, 200, { ok: true, state: s.state, name: s.name, message: s.state === 'online' ? 'Connected. Check your Messenger.' : 'Cookies saved. Connecting…' })
       }
 
       json(res, 404, { ok: false, error: 'Not found' })
