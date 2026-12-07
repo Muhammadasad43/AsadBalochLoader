@@ -14,6 +14,8 @@ Commands work in **your own chat, other people's chats, and groups** — and the
 | `+Scheduler [ID] "message" <time>` | Sends one message at that time. No ID = this chat. |
 | `+Scheduler Status` | Lists scheduled messages |
 | `+Stop Scheduler1` / `+Stop Scheduler all` | Cancels one / all |
+| `+TakeGroupID` | Lists every group you are in: name, member count, group ID |
+| `+TakeInboxID` | Lists the people you chat with and their thread IDs (use the ID in `+Convo` / `+Scheduler`) |
 | `+ChatGPT <question>` | Answers in the same chat. `+ChatGPT reset` clears the memory of that chat. |
 
 Examples:

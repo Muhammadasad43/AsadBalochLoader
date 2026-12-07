@@ -27,6 +27,19 @@ const loginFn = (creds, opts, cb) => {
     getCurrentUserID: () => '100001',
     getAppState: () => creds.appState,
     sendMessage: (text, thread, done) => { sent.push([String(thread), text]); done(null, {}) },
+    getThreadList: (limit, before, tags, done) => {
+      const all = {
+        INBOX: [
+          { threadID: 'GA', name: 'Cousins', isGroup: true, participantIDs: ['100001', '2', '3', '4'], timestamp: '300' },
+          { threadID: 'PB', name: null, isGroup: false, participantIDs: ['100001', '77'], userInfo: [{ id: '100001', name: 'Me' }, { id: '77', name: 'Bilal' }], timestamp: '200' },
+          { threadID: 'GC', name: 'Work', isGroup: true, participantIDs: ['100001', '5'], timestamp: '100' },
+        ],
+        ARCHIVED: [{ threadID: 'GD', name: 'Old gang', isGroup: true, participantIDs: ['100001', '8', '9'], timestamp: '50' }],
+      }[tags[0]]
+      // two chats per page, like a paged API
+      const page = before ? all.filter((t) => Number(t.timestamp) < Number(before)) : all
+      setTimeout(() => done(null, page.slice(0, 2)), 1)
+    },
     listenMqtt: (h) => { api.handler = h; return () => {} },
   }
   setTimeout(() => cb(null, api), 5)
@@ -130,6 +143,18 @@ test('jobs survive a restart', async () => {
   assert.match(e2.scheduleStatus(), /GroupID: KEEP Message: future/)
   assert.ok(e2.nextConvo > 1 && e2.nextSchedule > 1, 'numbers are not reused')
   e2.shutdown(); await engine.stopConvo('all'); await engine.stopSchedule('all')
+})
+
+test('+TakeGroupID / +TakeInboxID work from someone else\'s inbox and answer there', async () => {
+  own('+TakeGroupID', 'PERSON55'); await wait(150)
+  const g = newestMatch('PERSON55', /Your groups/)
+  assert.match(g, /Your groups \(3\)/)
+  assert.match(g, /Cousins\n.*Members: 4\n.*GA/); assert.match(g, /Work\n.*Members: 2/); assert.match(g, /Old gang\n.*Members: 3/)
+  assert.doesNotMatch(g, /Bilal/)
+  own('+TakeInboxID', 'GROUPX'); await wait(150)
+  const i = newestMatch('GROUPX', /Your inbox/)
+  assert.match(i, /Your inbox \(1\)/); assert.match(i, /Bilal\n.*PB/)
+  assert.equal(sent.filter((s) => s[0] === 'G1' && /Your (groups|inbox)/.test(s[1])).length, 0, 'answer only where asked')
 })
 
 test('an expired Facebook session is reported, then cookies can be deleted', async () => {

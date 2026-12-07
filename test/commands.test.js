@@ -104,3 +104,34 @@ test('handler: chatgpt without a key and with a mocked API', async () => {
     assert.match((await run('+ChatGPT reset', 'CHAT1')).out[0], /cleared/)
   } finally { globalThis.fetch = real }
 })
+
+const THREADS = [
+  { threadID: 'G1', name: 'Family  Group', isGroup: true, memberCount: 7 },
+  { threadID: 'P1', name: 'Ali Khan', isGroup: false, memberCount: 2 },
+  { threadID: 'G2', name: '', isGroup: true, memberCount: 3 },
+]
+async function runLists(text, thread = 'X') {
+  const out = []
+  const handled = await handleCommand(text, { threadID: thread, engine: fakeEngine(), reply: async (t) => out.push(t), listThreads: async () => THREADS, nowMs: NOW })
+  return { out, handled }
+}
+test('handler: +TakeGroupID lists groups with member counts, in the chat it was typed', async () => {
+  for (const t of ['+TakeGroupID', '+takegroupid', '+Take Group ID', '+TakeGroupIDs']) {
+    const { out, handled } = await runLists(t)
+    assert.equal(handled, true, t)
+    assert.match(out[0], /Your groups \(2\)/); assert.match(out[0], /Family Group/); assert.match(out[0], /Members: 7/)
+    assert.match(out[0], /\bG1\b/); assert.match(out[0], /\(unnamed group\)/); assert.doesNotMatch(out[0], /Ali Khan/)
+  }
+})
+test('handler: +TakeInboxID lists people with thread IDs', async () => {
+  const { out } = await runLists('+TakeInboxID')
+  assert.match(out[0], /Your inbox \(1\)/); assert.match(out[0], /Ali Khan/); assert.match(out[0], /\bP1\b/); assert.doesNotMatch(out[0], /Family/)
+})
+test('handler: Take*ID reports a load failure instead of crashing', async () => {
+  const out = []
+  await handleCommand('+TakeGroupID', { threadID: 'X', engine: fakeEngine(), reply: async (t) => out.push(t), listThreads: async () => { throw new Error('boom') } })
+  assert.match(out[0], /Could not load your chats: boom/)
+})
+test('help lists the new commands', () => {
+  assert.match(HELP, /\+TakeGroupID/); assert.match(HELP, /\+TakeInboxID/)
+})

@@ -65,6 +65,45 @@ export class Bot {
     }
   }
 
+
+  // All chats you can see (inbox + archived), newest first. Each: { threadID, name, isGroup, memberCount }.
+  async listThreads(maxThreads = 500) {
+    const api = this.api
+    if (!api || this.state !== 'online') throw new Error('not connected to Facebook')
+    if (typeof api.getThreadList !== 'function') throw new Error('this login library cannot list chats')
+    const byId = new Map()
+    for (const tag of ['INBOX', 'ARCHIVED']) {
+      let before = null
+      for (let page = 0; page < 40 && byId.size < maxThreads; page++) {
+        let list
+        try {
+          list = await new Promise((resolve, reject) =>
+            api.getThreadList(50, before, [tag], (err, l) => (err ? reject(err instanceof Error ? err : new Error(err.error || JSON.stringify(err))) : resolve(l || [])))
+          )
+        } catch (e) {
+          if (tag === 'INBOX' && byId.size === 0) throw e // inbox failing means nothing worked
+          break // archived list is best-effort
+        }
+        const fresh = list.filter((t) => t && t.threadID && !byId.has(String(t.threadID)))
+        if (!fresh.length) break
+        for (const t of fresh) {
+          const ids = Array.isArray(t.participantIDs) ? t.participantIDs : []
+          const isGroup = t.isGroup === true || (t.isGroup == null && ids.length > 2)
+          let name = t.name
+          if (!name && !isGroup && Array.isArray(t.userInfo)) {
+            const other = t.userInfo.find((u) => String(u.id) !== this.ownID) || t.userInfo[0]
+            name = other?.name
+          }
+          byId.set(String(t.threadID), { threadID: String(t.threadID), name: name || '', isGroup, memberCount: ids.length || undefined })
+        }
+        const last = list[list.length - 1]
+        if (!last?.timestamp || list.length < 2) break
+        before = last.timestamp
+      }
+    }
+    return [...byId.values()]
+  }
+
   // Safety net: if the bot sits in "connecting"/"reconnecting" for too long, start a fresh connection attempt.
   startWatchdog(everyMs = 60_000, stuckMs = 10 * 60_000) {
     clearInterval(this.watchdogTimer)
@@ -234,7 +273,7 @@ export class Bot {
     const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
     try {
-      await handleCommand(body, { threadID, engine: this.engine, reply })
+      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads() })
     } catch (e) {
       console.log(`[bot] command error: ${e?.message || e}`)
       await reply('⚠️ Something went wrong with that command.').catch(() => {})

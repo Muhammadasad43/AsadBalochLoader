@@ -5,6 +5,8 @@
 //   +Scheduler [ID] "message" <time>          send once, later
 //   +Scheduler Status / +Stop Scheduler1 / +Stop Scheduler all
 //   +ChatGPT <question> / +ChatGPT reset
+//   +TakeGroupID                              list your groups (name, members, ID)
+//   +TakeInboxID                              list your people/inbox chats (name, thread ID)
 //   +Help
 
 import { parseDelay, parseWhen, formatDelay, formatWhen } from './time.js'
@@ -24,8 +26,34 @@ export const HELP =
   '   e.g. +Scheduler "Good morning" 7:30AM 30-Dec\n' +
   '   +Scheduler Status · +Stop Scheduler1 · +Stop Scheduler all\n\n' +
   '🤖 +ChatGPT <question>   (+ChatGPT reset starts a new chat)\n\n' +
+  '👥 +TakeGroupID\n' +
+  '   Lists all groups you are in: name, member count and group ID.\n\n' +
+  '💬 +TakeInboxID\n' +
+  '   Lists the people you chat with and their thread IDs.\n' +
+  '   Use an ID in +Convo / +Scheduler to start a convo there.\n\n' +
   'Delay units: ms, s/sec/seconds, m/min/minutes, h/hours.\n' +
   'Times are Pakistan time (PKT). 13:01 and 1:01PM both work.'
+
+
+// ── +TakeGroupID / +TakeInboxID ─────────────────────────────────────
+const cleanName = (n) => String(n || '').replace(/\s+/g, ' ').trim()
+
+export function formatGroups(threads) {
+  const groups = threads.filter((t) => t.isGroup)
+  if (!groups.length) return '👥 You are not in any groups (or none could be loaded).'
+  const lines = groups.map((g, i) => {
+    const n = g.memberCount
+    return `${i + 1}. ${cleanName(g.name) || '(unnamed group)'}\n   👤 Members: ${n ?? '?'}\n   🆔 ${g.threadID}`
+  })
+  return `👥 Your groups (${groups.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: +Convo <ID> "message" 5s`
+}
+
+export function formatInbox(threads) {
+  const people = threads.filter((t) => !t.isGroup)
+  if (!people.length) return '💬 No personal chats could be loaded.'
+  const lines = people.map((p, i) => `${i + 1}. ${cleanName(p.name) || '(unknown person)'}\n   🆔 ${p.threadID}`)
+  return `💬 Your inbox (${people.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: +Convo <ID> "message" 5s`
+}
 
 const Q = '["“”„]'
 
@@ -87,13 +115,23 @@ export function parseSchedulerArgs(rest, nowMs = Date.now()) {
 const shiftNote = (shifted) => (shifted ? ' (tomorrow, because that time has passed today)' : '')
 
 // text: the full message. threadID: the chat it was typed in. reply(text) answers in that chat.
-export async function handleCommand(text, { threadID, engine, reply, nowMs = Date.now() }) {
+export async function handleCommand(text, { threadID, engine, reply, listThreads, nowMs = Date.now() }) {
   const T = text.trim()
   if (!T.startsWith('+')) return false
   let m
 
   if (/^\+\s*help\s*$/i.test(T) || /^\+\s*commands\s*$/i.test(T)) {
     await reply(HELP)
+  } else if (/^\+\s*take\s*group\s*ids?\s*$/i.test(T) || /^\+\s*take\s*inbox\s*ids?\s*$/i.test(T)) {
+    const wantGroups = /group/i.test(T)
+    if (!listThreads) return await reply('⚠️ Chat list is not available right now.'), true
+    let threads
+    try {
+      threads = await listThreads()
+    } catch (e) {
+      return await reply(`⚠️ Could not load your chats: ${String(e?.message || e).slice(0, 150)}`), true
+    }
+    await reply(wantGroups ? formatGroups(threads) : formatInbox(threads))
   } else if (/^\+\s*convo\s*status\s*$/i.test(T)) {
     await reply(engine.convoStatus())
   } else if (/^\+\s*scheduler\s*status\s*$/i.test(T)) {
