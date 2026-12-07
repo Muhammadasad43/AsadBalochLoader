@@ -1,7 +1,7 @@
 # LowfixBaloch Nexus
 
 Facebook Messenger automation bot with a small web page for the cookies.
-Commands work in **your own chat, other people's chats, and groups** — and the answer appears in the chat where you typed the command. Only messages **you** send are treated as commands.
+Commands work in **your own chat, other people's chats, and groups** — and the answer appears in the chat where you typed the command. Only messages **you** send are treated as commands. Commands are not case sensitive (`+HELP` = `+help`). The default prefix is `+`; change it with `+ChangePrefix`.
 
 ## Commands
 
@@ -16,6 +16,7 @@ Commands work in **your own chat, other people's chats, and groups** — and the
 | `+Stop Scheduler1` / `+Stop Scheduler all` | Cancels one / all |
 | `+TakeGroupID` | Lists every group you are in: name, member count, group ID |
 | `+TakeInboxID` | Lists the people you chat with and their thread IDs (use the ID in `+Convo` / `+Scheduler`) |
+| `+ChangePrefix <new>` | Changes the character commands start with, e.g. `+ChangePrefix .` then use `.Help`. Any symbol/digit/emoji (1-3 chars), no English letters. Saved across restarts. `+Help` shows the current prefix. |
 | `+ChatGPT <question>` | Answers in the same chat. `+ChatGPT reset` clears the memory of that chat. |
 
 Examples:

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 process.env.MIN_DELAY_MS = '1000'
-const { parseConvoArgs, parseSchedulerArgs, handleCommand, HELP } = await import('../src/commands.js')
+const { parseConvoArgs, parseSchedulerArgs, handleCommand, HELP, helpText, validatePrefix } = await import('../src/commands.js')
 
 const NOW = Date.UTC(2026, 11, 7, 5, 0) // 10:00 PKT
 const pkt = (y, mo, d, h, mi) => Date.UTC(y, mo - 1, d, h, mi) - 5 * 3600 * 1000
@@ -134,4 +134,63 @@ test('handler: Take*ID reports a load failure instead of crashing', async () => 
 })
 test('help lists the new commands', () => {
   assert.match(HELP, /\+TakeGroupID/); assert.match(HELP, /\+TakeInboxID/)
+})
+
+async function runP(text, prefix, extra = {}) {
+  const engine = fakeEngine(); const out = []
+  const handled = await handleCommand(text, { threadID: 'T1', engine, reply: async (t) => out.push(t), listThreads: async () => THREADS, prefix, nowMs: NOW, ...extra })
+  return { engine, out, handled }
+}
+test('help shows the current prefix', () => {
+  assert.match(HELP, /^Welcome to LowfixBaloch Nexus Bot\nCurrent Prefix: {5}\+\n/)
+  assert.match(helpText('.'), /Current Prefix: {5}\.\n/); assert.match(helpText('.'), /\.Convo \[ID\]/); assert.match(helpText('.'), /\.ChangePrefix/)
+  assert.match(HELP, /\+ChangePrefix/)
+})
+test('validatePrefix: symbols yes, letters/spaces no', () => {
+  for (const ok of ['.', '!', '#', '$', '/', '~', '1', '!!', '🔥', '@#$']) assert.equal(validatePrefix(ok).prefix, ok, ok)
+  for (const bad of ['', '   ', 'a', 'Z', '.a', 'ab', '!!!!', '. .', '"']) assert.ok(validatePrefix(bad).error, JSON.stringify(bad))
+})
+test('+ChangePrefix saves the new prefix and answers with it', async () => {
+  let saved = null
+  const r = await runP('+ChangePrefix .', '+', { setPrefix: async (p) => (saved = p) })
+  assert.equal(saved, '.'); assert.match(r.out[0], /Prefix changed to: \./)
+  assert.equal((await runP('+chageprefix !', '+', { setPrefix: async (p) => (saved = p) })).out.length, 1); assert.equal(saved, '!')
+  assert.equal((await runP('+CHANGEPREFIX 🔥', '+', { setPrefix: async (p) => (saved = p) })).out.length, 1); assert.equal(saved, '🔥')
+})
+test('+ChangePrefix rejects letters and keeps the old prefix', async () => {
+  let saved = null
+  for (const t of ['+ChangePrefix abc', '+ChangePrefix', '+ChangePrefix a.', '+ChangePrefix . .']) {
+    const r = await runP(t, '+', { setPrefix: async (p) => (saved = p) })
+    assert.match(r.out[0], /⚠️/, t)
+  }
+  assert.equal(saved, null)
+})
+test('a new prefix replaces the old one everywhere', async () => {
+  assert.equal((await runP('+Help', '.')).handled, false, 'old prefix no longer works')
+  const h = await runP('.Help', '.'); assert.equal(h.handled, true); assert.equal(h.out[0], helpText('.'))
+  assert.equal((await runP('. Help', '.')).handled, true)
+  assert.deepEqual((await runP('.Stop Convo1', '.')).engine.calls[0], ['stopConvo', '1'])
+  assert.equal((await runP('.Convo Status', '.')).out[0], 'CONVO-STATUS')
+  const c = await runP('.Convo "Hi" 5s', '.'); assert.match(c.out[0], /Stop it with \.Stop Convo1/)
+  assert.match((await runP('.TakeGroupID', '.')).out[0], /Your groups/)
+  assert.match((await runP('.ChangePrefix +', '.', { setPrefix: async () => {} })).out[0], /Prefix changed to: \+/)
+  // a message may start with + now, but not with the current prefix
+  assert.ok(!parseConvoArgs('"+hello" 5s', NOW, '.').error)
+  assert.ok(parseConvoArgs('".hello" 5s', NOW, '.').error)
+  assert.ok(parseConvoArgs('"+hello" 5s', NOW, '+').error)
+})
+test('every command is case-insensitive', async () => {
+  for (const t of ['+HELP', '+hElP', '+COMMANDS']) assert.equal((await run(t)).out[0], HELP, t)
+  assert.equal((await run('+CONVO STATUS')).out[0], 'CONVO-STATUS')
+  assert.equal((await run('+sChEdUlEr StAtUs')).out[0], 'SCHED-STATUS')
+  assert.deepEqual((await run('+STOP CONVO ALL')).engine.calls[0], ['stopConvo', 'all'])
+  assert.deepEqual((await run('+STOP SCHEDULER2')).engine.calls[0], ['stopSchedule', '2'])
+  assert.match((await runP('+TAKEGROUPID', '+')).out[0], /Your groups/)
+  assert.match((await runP('+takeinboxid', '+')).out[0], /Your inbox/)
+  const c = await run('+CONVO 18393838383847 "Hello" 5S 3:26PM'); assert.equal(c.engine.calls[0][1].delayMs, 5000)
+  assert.equal(parseConvoArgs('"x" 5 SECONDS 3:26PM', NOW).delayMs, 5000)
+  assert.equal(parseConvoArgs('"x" 5MIN 5:30PM 30-DEC', NOW).startAt, pkt(2026, 12, 30, 17, 30))
+  assert.equal(parseSchedulerArgs('"x" TOMORROW 9AM', NOW).at, pkt(2026, 12, 8, 9, 0))
+  assert.equal(parseSchedulerArgs('"x" 7:30am 30-dec', NOW).at, pkt(2026, 12, 30, 7, 30))
+  assert.match((await run('+CHATGPT RESET', 'C9')).out[0], /cleared/)
 })

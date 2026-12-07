@@ -157,6 +157,23 @@ test('+TakeGroupID / +TakeInboxID work from someone else\'s inbox and answer the
   assert.equal(sent.filter((s) => s[0] === 'G1' && /Your (groups|inbox)/.test(s[1])).length, 0, 'answer only where asked')
 })
 
+test('+ChangePrefix works from anywhere, is saved, and survives a restart', async () => {
+  own('+ChangePrefix .', 'PERSON8'); await wait(80)
+  assert.match(newestMatch('PERSON8', /Prefix changed/), /Prefix changed to: \./)
+  assert.equal(await kvGet('prefix'), '.')
+  const before = sent.length
+  own('+Help', 'PERSON8'); await wait(60)
+  assert.equal(sent.length, before, 'the old prefix is ignored')
+  own('.HELP', 'PERSON8'); await wait(60)
+  assert.match(newestMatch('PERSON8', /^Welcome/), /Current Prefix: {5}\.\n/)
+  own('.takegroupid', 'GZ'); await wait(150)
+  assert.match(newestMatch('GZ', /Your groups/), /Your groups/)
+  const b2 = new Bot({ loginFn }); await b2.loadPrefix()
+  assert.equal(b2.prefix, '.')
+  own('.ChangePrefix +', 'PERSON8'); await wait(80)
+  assert.equal(await kvGet('prefix'), '+')
+})
+
 test('an expired Facebook session is reported, then cookies can be deleted', async () => {
   api.handler(new Error('Not logged in'))
   await wait(30)

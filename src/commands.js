@@ -7,6 +7,7 @@
 //   +ChatGPT <question> / +ChatGPT reset
 //   +TakeGroupID                              list your groups (name, members, ID)
 //   +TakeInboxID                              list your people/inbox chats (name, thread ID)
+//   +ChangePrefix <new prefix>                change the character commands start with
 //   +Help
 
 import { parseDelay, parseWhen, formatDelay, formatWhen } from './time.js'
@@ -15,50 +16,70 @@ import { askChatGPT, resetChat } from './chatgpt.js'
 
 export const WELCOME = 'Welcome to LowfixBaloch Nexus Bot'
 
-export const HELP =
-  `${WELCOME}\n\n` +
-  '📌 Commands (work in any chat or group)\n\n' +
-  '🔁 +Convo [ID] "message" <delay> [time]\n' +
-  '   e.g. +Convo 18393838383847 "Hello mic testing!" 5s 3:26PM\n' +
-  '   No ID = this chat. No time = start now.\n' +
-  '   +Convo Status · +Stop Convo1 · +Stop Convo all\n\n' +
-  '⏰ +Scheduler [ID] "message" <time>\n' +
-  '   e.g. +Scheduler "Good morning" 7:30AM 30-Dec\n' +
-  '   +Scheduler Status · +Stop Scheduler1 · +Stop Scheduler all\n\n' +
-  '🤖 +ChatGPT <question>   (+ChatGPT reset starts a new chat)\n\n' +
-  '👥 +TakeGroupID\n' +
-  '   Lists all groups you are in: name, member count and group ID.\n\n' +
-  '💬 +TakeInboxID\n' +
-  '   Lists the people you chat with and their thread IDs.\n' +
-  '   Use an ID in +Convo / +Scheduler to start a convo there.\n\n' +
-  'Delay units: ms, s/sec/seconds, m/min/minutes, h/hours.\n' +
-  'Times are Pakistan time (PKT). 13:01 and 1:01PM both work.'
+export const DEFAULT_PREFIX = '+'
 
+export function helpText(p = DEFAULT_PREFIX) {
+  return (
+    `${WELCOME}\n` +
+    `Current Prefix:     ${p}\n\n` +
+    `📌 Commands (work in any chat or group; not case sensitive)\n\n` +
+    `🔁 ${p}Convo [ID] "message" <delay> [time]\n` +
+    `   e.g. ${p}Convo 18393838383847 "Hello mic testing!" 5s 3:26PM\n` +
+    `   No ID = this chat. No time = start now.\n` +
+    `   ${p}Convo Status · ${p}Stop Convo1 · ${p}Stop Convo all\n\n` +
+    `⏰ ${p}Scheduler [ID] "message" <time>\n` +
+    `   e.g. ${p}Scheduler "Good morning" 7:30AM 30-Dec\n` +
+    `   ${p}Scheduler Status · ${p}Stop Scheduler1 · ${p}Stop Scheduler all\n\n` +
+    `🤖 ${p}ChatGPT <question>   (${p}ChatGPT reset starts a new chat)\n\n` +
+    `👥 ${p}TakeGroupID\n` +
+    `   Lists all groups you are in: name, member count and group ID.\n\n` +
+    `💬 ${p}TakeInboxID\n` +
+    `   Lists the people you chat with and their thread IDs.\n` +
+    `   Use an ID in ${p}Convo / ${p}Scheduler to start a convo there.\n\n` +
+    `🔣 ${p}ChangePrefix <new prefix>\n` +
+    `   e.g. ${p}ChangePrefix .   → commands now start with a dot.\n` +
+    `   Any symbol, digit or emoji works (1-3 characters), but no English letters or spaces.\n\n` +
+    `Delay units: ms, s/sec/seconds, m/min/minutes, h/hours.\n` +
+    `Times are Pakistan time (PKT). 13:01 and 1:01PM both work.`
+  )
+}
+
+export const HELP = helpText(DEFAULT_PREFIX)
+
+// A prefix is 1-3 characters, no English letters, no whitespace, no quote marks.
+export function validatePrefix(raw) {
+  const chars = [...String(raw || '').trim()]
+  if (!chars.length) return { error: 'Write the new prefix after the command, e.g. ChangePrefix .' }
+  if (chars.length > 3) return { error: 'The prefix can have at most 3 characters.' }
+  const bad = chars.find((c) => /[A-Za-z\s"“”„]/.test(c))
+  if (bad) return { error: 'The prefix cannot contain English letters, spaces or quote marks. Use a symbol like . ! # $ / ~ or a digit or emoji.' }
+  return { prefix: chars.join('') }
+}
 
 // ── +TakeGroupID / +TakeInboxID ─────────────────────────────────────
 const cleanName = (n) => String(n || '').replace(/\s+/g, ' ').trim()
 
-export function formatGroups(threads) {
+export function formatGroups(threads, p = '+') {
   const groups = threads.filter((t) => t.isGroup)
   if (!groups.length) return '👥 You are not in any groups (or none could be loaded).'
   const lines = groups.map((g, i) => {
     const n = g.memberCount
     return `${i + 1}. ${cleanName(g.name) || '(unnamed group)'}\n   👤 Members: ${n ?? '?'}\n   🆔 ${g.threadID}`
   })
-  return `👥 Your groups (${groups.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: +Convo <ID> "message" 5s`
+  return `👥 Your groups (${groups.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: ${p}Convo <ID> "message" 5s`
 }
 
-export function formatInbox(threads) {
+export function formatInbox(threads, p = '+') {
   const people = threads.filter((t) => !t.isGroup)
   if (!people.length) return '💬 No personal chats could be loaded.'
   const lines = people.map((p, i) => `${i + 1}. ${cleanName(p.name) || '(unknown person)'}\n   🆔 ${p.threadID}`)
-  return `💬 Your inbox (${people.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: +Convo <ID> "message" 5s`
+  return `💬 Your inbox (${people.length})\n\n${lines.join('\n\n')}\n\nUse an ID like: ${p}Convo <ID> "message" 5s`
 }
 
 const Q = '["“”„]'
 
 // Optional thread ID, then the "quoted message". Returns { target, text, after } or { error }.
-function takeTargetAndMessage(rest) {
+function takeTargetAndMessage(rest, prefix = '+') {
   let r = rest.trim()
   let target = null
   const tm = r.match(new RegExp(`^(\\d{5,})\\s+(?=${Q})`))
@@ -72,14 +93,14 @@ function takeTargetAndMessage(rest) {
   const text = r.slice(1, last).trim()
   if (!text) return { error: 'The message is empty.' }
   if (text.length > 4000) return { error: 'The message is too long (max 4000 characters).' }
-  if (text.trimStart().startsWith('+')) return { error: 'The message cannot start with "+" (it would be read as a command).' }
+  if (text.trimStart().startsWith(prefix)) return { error: `The message cannot start with "${prefix}" (it would be read as a command).` }
   return { target, text, after: r.slice(last + 1).trim() }
 }
 
 const stripBrackets = (s) => s.trim().replace(/^\[\s*/, '').replace(/\s*\]$/, '').trim()
 
-export function parseConvoArgs(rest, nowMs = Date.now()) {
-  const t = takeTargetAndMessage(rest)
+export function parseConvoArgs(rest, nowMs = Date.now(), prefix = '+') {
+  const t = takeTargetAndMessage(rest, prefix)
   if (t.error) return t
   const dm = t.after.match(/^(\d+(?:\.\d+)?)\s*([a-z]+)\s*(.*)$/i)
   if (!dm) return { error: 'After the message give the delay, e.g. 5s, 2min, 1000ms.' }
@@ -101,8 +122,8 @@ export function parseConvoArgs(rest, nowMs = Date.now()) {
   return { target: t.target, text: t.text, delayMs, startAt, shifted, immediate: !timeStr }
 }
 
-export function parseSchedulerArgs(rest, nowMs = Date.now()) {
-  const t = takeTargetAndMessage(rest)
+export function parseSchedulerArgs(rest, nowMs = Date.now(), prefix = '+') {
+  const t = takeTargetAndMessage(rest, prefix)
   if (t.error) return t
   const timeStr = stripBrackets(t.after)
   if (!timeStr) return { error: 'Give the time after the message, e.g. 3:26PM or 3:26PM 30-Dec.' }
@@ -115,13 +136,26 @@ export function parseSchedulerArgs(rest, nowMs = Date.now()) {
 const shiftNote = (shifted) => (shifted ? ' (tomorrow, because that time has passed today)' : '')
 
 // text: the full message. threadID: the chat it was typed in. reply(text) answers in that chat.
-export async function handleCommand(text, { threadID, engine, reply, listThreads, nowMs = Date.now() }) {
-  const T = text.trim()
-  if (!T.startsWith('+')) return false
+export async function handleCommand(text, { threadID, engine, reply, listThreads, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
+  const P = prefix
+  const raw = text.trim()
+  if (!raw.startsWith(P)) return false
+  // inside, every command is matched in its "+" form, so one set of patterns serves any prefix
+  const T = '+' + raw.slice(P.length).trimStart()
   let m
 
   if (/^\+\s*help\s*$/i.test(T) || /^\+\s*commands\s*$/i.test(T)) {
-    await reply(HELP)
+    await reply(helpText(P))
+  } else if ((m = T.match(/^\+\s*chan?ge\s*prefix(?:\s+(.*))?$/i))) {
+    const v = validatePrefix(m[1])
+    if (v.error) return await reply(`⚠️ ${v.error}\n\nCurrent prefix: ${P}\nExample: ${P}ChangePrefix .`), true
+    if (!setPrefix) return await reply('⚠️ Changing the prefix is not available right now.'), true
+    try {
+      await setPrefix(v.prefix)
+    } catch (e) {
+      return await reply(`⚠️ Could not save the new prefix: ${String(e?.message || e).slice(0, 120)}`), true
+    }
+    await reply(`✅ Prefix changed to: ${v.prefix}\n\nFrom now on start commands with ${v.prefix} (e.g. ${v.prefix}Help, ${v.prefix}ChangePrefix ${P}).`)
   } else if (/^\+\s*take\s*group\s*ids?\s*$/i.test(T) || /^\+\s*take\s*inbox\s*ids?\s*$/i.test(T)) {
     const wantGroups = /group/i.test(T)
     if (!listThreads) return await reply('⚠️ Chat list is not available right now.'), true
@@ -131,46 +165,46 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     } catch (e) {
       return await reply(`⚠️ Could not load your chats: ${String(e?.message || e).slice(0, 150)}`), true
     }
-    await reply(wantGroups ? formatGroups(threads) : formatInbox(threads))
+    await reply(wantGroups ? formatGroups(threads, P) : formatInbox(threads, P))
   } else if (/^\+\s*convo\s*status\s*$/i.test(T)) {
     await reply(engine.convoStatus())
   } else if (/^\+\s*scheduler\s*status\s*$/i.test(T)) {
     await reply(engine.scheduleStatus())
   } else if ((m = T.match(/^\+\s*stop\s*convo\s*#?\s*(\d+|all)?\s*$/i))) {
-    if (!m[1]) return await reply('Say which one: +Stop Convo1 (see +Convo Status), or +Stop Convo all.'), true
+    if (!m[1]) return await reply(`Say which one: ${P}Stop Convo1 (see ${P}Convo Status), or ${P}Stop Convo all.`), true
     const gone = await engine.stopConvo(m[1].toLowerCase())
     await reply(gone.length ? `🛑 Stopped ${gone.map((c) => `Convo ${c.id} (${c.sent} sent)`).join(', ')}.` : `No running Convo ${m[1]}.`)
   } else if ((m = T.match(/^\+\s*stop\s*scheduler\s*#?\s*(\d+|all)?\s*$/i))) {
-    if (!m[1]) return await reply('Say which one: +Stop Scheduler1 (see +Scheduler Status), or +Stop Scheduler all.'), true
+    if (!m[1]) return await reply(`Say which one: ${P}Stop Scheduler1 (see ${P}Scheduler Status), or ${P}Stop Scheduler all.`), true
     const gone = await engine.stopSchedule(m[1].toLowerCase())
     await reply(gone.length ? `🛑 Cancelled ${gone.map((s) => `Scheduler ${s.id}`).join(', ')}.` : `No scheduled Scheduler ${m[1]}.`)
   } else if (/^\+\s*convo\b/i.test(T)) {
     const rest = T.replace(/^\+\s*convo/i, '').trim()
-    if (!rest || /^help$/i.test(rest)) return await reply(HELP), true
-    const p = parseConvoArgs(rest, nowMs)
-    if (p.error) return await reply(`⚠️ ${p.error}\n\nExample: +Convo "Hello" 5s 3:26PM`), true
+    if (!rest || /^help$/i.test(rest)) return await reply(helpText(P)), true
+    const p = parseConvoArgs(rest, nowMs, P)
+    if (p.error) return await reply(`⚠️ ${p.error}\n\nExample: ${P}Convo "Hello" 5s 3:26PM`), true
     const r = await engine.addConvo({ thread: p.target || threadID, text: p.text, delayMs: p.delayMs, startAt: p.startAt, origin: threadID })
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
       `✅ Convo ${j.id} started\nGroupID: ${j.thread}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\nDelay: ${formatDelay(j.delayMs)}\n` +
-        `Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n\nStop it with +Stop Convo${j.id}`
+        `Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n\nStop it with ${P}Stop Convo${j.id}`
     )
   } else if (/^\+\s*scheduler\b/i.test(T)) {
     const rest = T.replace(/^\+\s*scheduler/i, '').trim()
-    if (!rest || /^help$/i.test(rest)) return await reply(HELP), true
-    const p = parseSchedulerArgs(rest, nowMs)
-    if (p.error) return await reply(`⚠️ ${p.error}\n\nExample: +Scheduler "Good morning" 7:30AM 30-Dec`), true
+    if (!rest || /^help$/i.test(rest)) return await reply(helpText(P)), true
+    const p = parseSchedulerArgs(rest, nowMs, P)
+    if (p.error) return await reply(`⚠️ ${p.error}\n\nExample: ${P}Scheduler "Good morning" 7:30AM 30-Dec`), true
     const r = await engine.addSchedule({ thread: p.target || threadID, text: p.text, at: p.at, origin: threadID })
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
       `✅ Scheduler ${j.id} set\nGroupID: ${j.thread}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
-        `Time: ${formatWhen(j.at, nowMs)}${shiftNote(p.shifted)}\n\nCancel it with +Stop Scheduler${j.id}`
+        `Time: ${formatWhen(j.at, nowMs)}${shiftNote(p.shifted)}\n\nCancel it with ${P}Stop Scheduler${j.id}`
     )
   } else if (/^\+\s*chatgpt\b/i.test(T)) {
     const q = T.replace(/^\+\s*chatgpt/i, '').trim()
-    if (!q) return await reply('Ask something, e.g. +ChatGPT what is the capital of Japan?'), true
+    if (!q) return await reply(`Ask something, e.g. ${P}ChatGPT what is the capital of Japan?`), true
     if (/^(reset|clear|new)$/i.test(q)) {
       resetChat(threadID)
       return await reply('🧹 ChatGPT memory for this chat is cleared.'), true

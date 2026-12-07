@@ -2,8 +2,7 @@
 
 import { createRequire } from 'node:module'
 import { kvGet, kvSet, kvDelete, encrypt, decrypt } from './storage.js'
-import { handleCommand } from './commands.js'
-import { WELCOME } from './commands.js'
+import { handleCommand, WELCOME, DEFAULT_PREFIX } from './commands.js'
 
 const require = createRequire(import.meta.url)
 
@@ -46,6 +45,7 @@ export class Bot {
     this.seen = new Set()
     this.saveTimer = null
     this.now = now
+    this.prefix = DEFAULT_PREFIX
     this.watchdogTimer = null
     this.stateSeen = { state: null, since: now() }
   }
@@ -123,8 +123,24 @@ export class Bot {
     this.watchdogTimer.unref?.()
   }
 
+  // ── command prefix (saved, so it survives restarts) ─────────────────
+  async loadPrefix() {
+    try {
+      const p = await kvGet('prefix')
+      if (p) this.prefix = p
+    } catch (e) {
+      console.log(`[bot] could not load the prefix: ${e?.message || e}`)
+    }
+  }
+
+  async setPrefix(p) {
+    await kvSet('prefix', p)
+    this.prefix = p
+  }
+
   // ── life cycle ──────────────────────────────────────────────────────
   async start() {
+    await this.loadPrefix()
     const enc = await kvGet('appstate')
     if (!enc) {
       this.state = 'no-cookies'
@@ -218,7 +234,7 @@ export class Bot {
     this.saveTimer.unref?.()
 
     try {
-      await this.send(this.ownID, `${WELCOME}\n\nBot Connected Successfully ✅\n\nSend +Help in any chat to see the commands.`)
+      await this.send(this.ownID, `${WELCOME}\n\nBot Connected Successfully ✅\nCurrent Prefix:     ${this.prefix}\n\nSend ${this.prefix}Help in any chat to see the commands.`)
     } catch (e) {
       console.log(`[bot] could not send the connected message: ${e?.message || e}`)
     }
@@ -261,7 +277,7 @@ export class Bot {
     if (!event || (event.type !== 'message' && event.type !== 'message_reply')) return
     if (String(event.senderID) !== this.ownID) return // only YOU can give commands
     const body = typeof event.body === 'string' ? event.body.trim() : ''
-    if (!body.startsWith('+')) return
+    if (!body.startsWith(this.prefix)) return
 
     const id = event.messageID
     if (id) {
@@ -273,7 +289,7 @@ export class Bot {
     const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
     try {
-      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads() })
+      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
     } catch (e) {
       console.log(`[bot] command error: ${e?.message || e}`)
       await reply('⚠️ Something went wrong with that command.').catch(() => {})
