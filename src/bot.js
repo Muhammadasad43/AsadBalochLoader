@@ -7,7 +7,10 @@ import { LongCpStore as CpStore } from './cplong.js'
 
 const require = createRequire(import.meta.url)
 
+// Every account gets its OWN copy of the library (fresh module state), so one account's login can never
+// overwrite the session data of another account.
 function defaultLogin() {
+  for (const k of Object.keys(require.cache)) if (k.includes('fca-unofficial')) delete require.cache[k]
   const mod = require('@dongdev/fca-unofficial')
   const fn = typeof mod === 'function' ? mod : mod.login || mod.default
   if (typeof fn !== 'function') throw new Error('Could not find login() in @dongdev/fca-unofficial')
@@ -164,9 +167,17 @@ export class Bot {
       for (let page = 0; page < 40 && byId.size < maxThreads; page++) {
         let list
         try {
-          list = await new Promise((resolve, reject) =>
-            api.getThreadList(50, before, [tag], (err, l) => (err ? reject(err instanceof Error ? err : new Error(err.error || JSON.stringify(err))) : resolve(l || [])))
-          )
+          for (let attempt = 0; ; attempt++) {
+            try {
+              list = await new Promise((resolve, reject) =>
+                api.getThreadList(50, before, [tag], (err, l) => (err ? reject(err instanceof Error ? err : new Error(err.error || JSON.stringify(err))) : resolve(l || [])))
+              )
+              break
+            } catch (e) {
+              if (attempt >= 2 || !/invalid response/i.test(String(e?.message || e))) throw e
+              await new Promise((r) => setTimeout(r, 2500)) // Facebook sometimes answers badly once: try again
+            }
+          }
         } catch (e) {
           if (tag === 'INBOX' && byId.size === 0) throw e // inbox failing means nothing worked
           break // archived list is best-effort
@@ -292,7 +303,7 @@ export class Bot {
     this.detail = ''
     let api
     try {
-      const login = this.loginFn || defaultLogin()
+      const login = this.loginFn || (this.ownLogin ??= defaultLogin())
       api = await new Promise((resolve, reject) => {
         // a login that never answers must not leave the bot stuck in "connecting" forever
         const t = setTimeout(() => reject(new Error('login timed out')), LOGIN_TIMEOUT_MS)
