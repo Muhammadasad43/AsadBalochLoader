@@ -4,6 +4,7 @@ import { AccountManager } from './accounts.js'
 import { JobEngine } from './jobs.js'
 import { createServer } from './server.js'
 import { startKeepAlive } from './keepalive.js'
+import { importCpFiles } from './cpfiles.js'
 
 const PORT = Number(process.env.PORT) || 3000
 
@@ -28,6 +29,9 @@ onStorageChange(({ mode, reason }) => {
 
 const server = createServer(manager)
 server.listen(PORT, '0.0.0.0', () => console.log(`[server] LowfixBaloch Nexus listening on ${PORT}`))
+
+// saved messages from the cp/ folder (cp/Math1.txt -> Math1)
+await importCpFiles(manager.cps).catch((e) => console.log(`[cpfiles] import failed: ${e?.message || e}`))
 
 await engine.load()
 manager.start().catch((e) => console.log(`[accounts] start error: ${e?.message || e}`))

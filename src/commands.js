@@ -17,7 +17,8 @@
 import { parseDelay, parseWhen, formatDelay, formatWhen } from './time.js'
 import { MIN_DELAY_MS, MAX_DELAY_MS, SCOPE_LABEL } from './jobs.js'
 import { askChatGPT, resetChat } from './chatgpt.js'
-import { bold } from './format.js'
+import { bold, fixMarkdown } from './format.js'
+import { splitLines, previewText } from './lines.js'
 import { checkTextLong as checkText, CP_MAX_CHARS } from './cplong.js'
 
 export const WELCOME = 'Welcome to LowfixBaloch Nexus Bot'
@@ -68,6 +69,7 @@ export function helpText(p = DEFAULT_PREFIX) {
     'Delay: 5s · 2min · 1h',
     'Time: 3:26PM · 3:26PM 30-Dec (PKT)',
     'Broadcast to: inbox (people) · groups · all (default)',
+    'Line breaks in a saved message = separate messages',
     '[ ] = optional · Name = a saved message',
   ].join('\n')
 }
@@ -224,7 +226,7 @@ async function runCp(T, { cps, reply, P }) {
       await cps.ready()
       const items = cps.list()
       if (!items.length) return void (await reply(`📋 No saved messages yet.\n\nSave one: ${P}CPSave Math1 > your text`))
-      const lines = items.map((c, i) => `${i + 1}. ${c.name} — ${oneLine(c.text, 50)}`)
+      const lines = items.map((c, i) => `${i + 1}. ${c.name} — ${splitLines(c.text).length} message(s) — ${oneLine(c.text, 40)}`)
       return void (await reply(`📋 ${bold('Saved messages')} (${items.length})\n\n${lines.join('\n')}`))
     }
     if ((m = T.match(new RegExp(`^\\+\\s*cp\\s*(?:unsave|delete)\\s+${CPNAME}\\s*$`, 'iu')))) {
@@ -350,7 +352,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     const j = r.job
     const gap = engine.gapMs || 5000
     await reply(
-      `✅ ${bold(`Broadcast ${j.id} ${p.immediate ? 'started' : 'set'}`)}\nTo: ${SCOPE_LABEL[j.scope]} (${count})\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
+      `✅ ${bold(`Broadcast ${j.id} ${p.immediate ? 'started' : 'set'}`)}\nTo: ${SCOPE_LABEL[j.scope]} (${count})\nMessage: ${previewText(j.text, 80)}\n` +
         `${j.mode === 'convo' ? `Mode: repeating\nDelay: ${formatDelay(j.delayMs)}` : 'Mode: one time'}\n` +
         `Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n` +
         `Pace: 1 message per ${formatDelay(gap)} (about ${formatDelay(count * gap)} per round)\n\nStop it with ${P}Stop Broadcast${j.id}`
@@ -373,8 +375,8 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
-      `✅ ${bold(`Convo ${j.id} started`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\nDelay: ${formatDelay(j.delayMs)}\n` +
-        `Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n\nStop it with ${P}Stop Convo${j.id}`
+      `✅ ${bold(`Convo ${j.id} started`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${previewText(j.text, 80)}\nDelay: ${formatDelay(j.delayMs)}\n` +
+        `${splitLines(j.text).length > 1 ? `Sends: line by line, ${splitLines(j.text).length} messages, then starts again from the first\n` : ''}Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n\nStop it with ${P}Stop Convo${j.id}`
     )
   } else if (/^\+\s*scheduler\b/i.test(T)) {
     const rest = T.replace(/^\+\s*scheduler/i, '').trim()
@@ -394,8 +396,8 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
-      `✅ ${bold(`Scheduler ${j.id} set`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
-        `Time: ${formatWhen(j.at, nowMs)}${shiftNote(p.shifted)}\n\nCancel it with ${P}Stop Scheduler${j.id}`
+      `✅ ${bold(`Scheduler ${j.id} set`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${previewText(j.text, 80)}\n` +
+        `${splitLines(j.text).length > 1 ? `Sends: all ${splitLines(j.text).length} lines, first to last, once\n` : ''}Time: ${formatWhen(j.at, nowMs)}${shiftNote(p.shifted)}\n\nCancel it with ${P}Stop Scheduler${j.id}`
     )
   } else if (/^\+\s*chatgpt\b/i.test(T)) {
     const q = T.replace(/^\+\s*chatgpt/i, '').trim()
@@ -405,7 +407,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
       return await reply(`🧹 ${bold('ChatGPT')} memory for this chat is cleared.`), true
     }
     const r = await askChatGPT(threadID, q)
-    await reply(r.error ? `⚠️ ${r.error}` : r.answer)
+    await reply(r.error ? `⚠️ ${r.error}` : fixMarkdown(r.answer))
   } else {
     return false // unknown "+something": ignore, it may just be normal chat
   }

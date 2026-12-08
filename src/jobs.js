@@ -3,6 +3,7 @@
 import { kvGet, kvSet } from './storage.js'
 import { formatDelay, formatWhen } from './time.js'
 import { bold } from './format.js'
+import { splitLines, previewText, LINE_GAP_MS } from './lines.js'
 
 const acct = (a) => (a ? String(a) : null) // the Facebook account a job belongs to (null = before accounts existed)
 
@@ -44,7 +45,7 @@ export class JobEngine {
     const state = {
       nextConvo: this.nextConvo,
       nextSchedule: this.nextSchedule,
-      convos: [...this.convos.values()].map(({ id, thread, text, delayMs, startAt, origin, account }) => ({ id, thread, text, delayMs, startAt, origin, account })),
+      convos: [...this.convos.values()].map(({ id, thread, text, delayMs, startAt, origin, account, next }) => ({ id, thread, text, delayMs, startAt, origin, account, next })),
       schedules: [...this.schedules.values()].map(({ id, thread, text, at, origin, account }) => ({ id, thread, text, at, origin, account })),
       nextBroadcast: this.nextBroadcast,
       broadcasts: [...this.broadcasts.values()].map(({ id, scope, mode, text, delayMs, startAt, origin, account, sent, failed, rounds, pending, roundTotal, roundDone }) => ({ id, scope, mode, text, delayMs, startAt, origin, account, sent, failed, rounds, pending, roundTotal, roundDone })),
@@ -109,7 +110,7 @@ export class JobEngine {
 
   // ── convos ──────────────────────────────────────────────────────────
   #newConvo(c) {
-    return { id: c.id, thread: String(c.thread), text: c.text, delayMs: c.delayMs, startAt: c.startAt, origin: String(c.origin || c.thread), account: acct(c.account), sent: 0, timer: null, stopped: false, failSince: 0, lastErr: null }
+    return { id: c.id, thread: String(c.thread), text: c.text, delayMs: c.delayMs, startAt: c.startAt, origin: String(c.origin || c.thread), account: acct(c.account), sent: 0, next: c.next || 0, timer: null, stopped: false, failSince: 0, lastErr: null }
   }
 
   // The jobs of one account (an account never sees or controls another account's jobs).
@@ -140,7 +141,10 @@ export class JobEngine {
     if (c.startAt - Date.now() > 1000) return this.#armConvo(c, c.startAt - Date.now()) // started early by a long timer
     const began = Date.now()
     try {
-      await this.send(c.thread, c.text, c.account)
+      // a text with line breaks is several messages: one line per tick, then back to the first line
+      const lines = splitLines(c.text)
+      await this.send(c.thread, lines[c.next % lines.length], c.account)
+      c.next = (c.next + 1) % lines.length
       c.sent += 1
       c.failSince = 0
       c.lastErr = null
@@ -196,7 +200,15 @@ export class JobEngine {
   async #fireSchedule(s) {
     if (s.stopped) return
     try {
-      await this.send(s.thread, s.text, s.account)
+      // every line is one message, sent first to last (a retry continues where it stopped)
+      const lines = splitLines(s.text)
+      s.lineIdx = s.lineIdx || 0
+      while (s.lineIdx < lines.length) {
+        if (s.stopped) return
+        await this.send(s.thread, lines[s.lineIdx], s.account)
+        s.lineIdx += 1
+        if (s.lineIdx < lines.length) await new Promise((r) => setTimeout(r, LINE_GAP_MS))
+      }
       s.stopped = true
       this.schedules.delete(s.id)
       await this.#save()
@@ -235,7 +247,7 @@ export class JobEngine {
       id: b.id, account: acct(b.account), scope: SCOPE_LABEL[b.scope] ? b.scope : 'all', mode: b.mode === 'convo' ? 'convo' : 'once', text: b.text, delayMs: b.delayMs || 0,
       startAt: b.startAt, origin: String(b.origin), sent: b.sent || 0, failed: b.failed || 0, rounds: b.rounds || 0,
       pending: Array.isArray(b.pending) ? b.pending.map(String) : null, roundTotal: b.roundTotal || 0, roundDone: b.roundDone || 0,
-      timer: null, stopped: false, halted: false, running: false, failSince: 0, streak: 0, lastErr: null,
+      timer: null, stopped: false, halted: false, running: false, failSince: 0, streak: 0, lastErr: null, lineIdx: 0,
     }
   }
 
@@ -279,6 +291,22 @@ export class JobEngine {
     }
   }
 
+  // Sends every line of the text to the chat at the front of the queue, first to last.
+  // Returns false when the broadcast was stopped half way. A retry continues at the line where it stopped.
+  async #sendLines(b) {
+    const lines = splitLines(b.text)
+    while (b.lineIdx < lines.length) {
+      await this.send(b.pending[0], lines[b.lineIdx], b.account)
+      b.lineIdx += 1
+      if (b.lineIdx < lines.length) {
+        await this.#nap(b, LINE_GAP_MS)
+        if (b.stopped || b.halted) return false
+      }
+    }
+    b.lineIdx = 0
+    return true
+  }
+
   async #endBroadcast(b, note) {
     b.stopped = true
     clearTimeout(b.timer)
@@ -316,7 +344,7 @@ export class JobEngine {
         await this.#slot(b)
         if (b.stopped || b.halted) return
         try {
-          await this.send(b.pending[0], b.text, b.account)
+          if (!(await this.#sendLines(b))) return
           b.sent += 1
           b.roundDone += 1
           b.pending.shift()
@@ -337,6 +365,7 @@ export class JobEngine {
           console.log(`[broadcast ${b.id}] could not send to ${b.pending[0]}: ${msg.slice(0, 120)}`)
           b.failed += 1
           b.roundDone += 1
+          b.lineIdx = 0
           b.pending.shift()
           b.streak += 1
           if (b.streak >= BROADCAST_FAIL_STREAK) {
@@ -490,4 +519,4 @@ export class JobEngine {
 }
 
 const chatLines = (id, names) => `Chat: ${names?.[id] || '(name unavailable)'}\nID: ${id}`
-const preview = (t) => (t.length > 60 ? t.slice(0, 60) + '…' : t)
+const preview = (t) => previewText(t, 60)
