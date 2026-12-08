@@ -5,7 +5,6 @@ import { JobEngine } from './jobs.js'
 import { createServer } from './server.js'
 import { startKeepAlive } from './keepalive.js'
 import { importCpFiles } from './cpfiles.js'
-import { runOnce } from './oneshot.js'
 
 const PORT = Number(process.env.PORT) || 3000
 
@@ -37,7 +36,6 @@ await importCpFiles(manager.cps).catch((e) => console.log(`[cpfiles] import fail
 await engine.load()
 manager.start().catch((e) => console.log(`[accounts] start error: ${e?.message || e}`))
 manager.startWatchdog()
-runOnce(manager).catch(() => {})
 startKeepAlive()
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
