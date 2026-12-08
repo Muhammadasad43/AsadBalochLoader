@@ -22,7 +22,7 @@ import { checkTextLong as checkText, CP_MAX_CHARS } from './cplong.js'
 
 export const WELCOME = 'Welcome to LowfixBaloch Nexus Bot'
 
-export const DEFAULT_PREFIX = '+'
+export const DEFAULT_PREFIX = '💀'
 
 export function helpText(p = DEFAULT_PREFIX) {
   return [
