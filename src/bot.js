@@ -252,16 +252,19 @@ export class Bot {
       this.detail = 'Stored cookies cannot be decrypted (ENCRYPTION_KEY changed?). Paste them again.'
       return
     }
+    if (this.#cookiesAreOtherAccount(appState)) return
     await this.connect(appState)
   }
 
   async useAppState(appState) {
     await kvSet(this.appKey, encrypt(JSON.stringify(appState)))
     this.retries = 0
+    if (this.#cookiesAreOtherAccount(appState)) return
     await this.connect(appState)
   }
 
   async clearCookies() {
+    this.wantSeq = (this.wantSeq || 0) + 1
     await this.disconnect()
     await kvDelete(this.appKey)
     this.state = 'no-cookies'
@@ -275,13 +278,14 @@ export class Bot {
     clearInterval(this.saveTimer)
     try {
       if (typeof this.stopListening === 'function') this.stopListening()
+      else if (typeof this.stopListening?.stopListening === "function") this.stopListening.stopListening()
     } catch {}
     this.stopListening = null
     this.api = null
     this.ownID = null
   }
 
-  async connect(appState) {
+  async connectNow(appState) {
     await this.disconnect()
     const mySession = this.session
     this.state = this.retries ? 'reconnecting' : 'connecting'
@@ -294,7 +298,7 @@ export class Bot {
         const t = setTimeout(() => reject(new Error('login timed out')), LOGIN_TIMEOUT_MS)
         login(
           { appState },
-          { listenEvents: true, selfListen: true, logLevel: 'silent', autoMarkRead: false, autoMarkDelivery: false, online: false },
+          { listenEvents: true, selfListen: true, logLevel: 'silent', autoMarkRead: false, autoMarkDelivery: false, online: false, autoReconnect: false },
           (err, a) => {
             clearTimeout(t)
             err ? reject(err) : resolve(a)
@@ -316,6 +320,7 @@ export class Bot {
 
     this.api = api
     this.ownID = String(api.getCurrentUserID())
+    if (this.#wrongAccount()) return
     this.state = 'online'
     this.detail = ''
     this.retries = 0
@@ -343,6 +348,7 @@ export class Bot {
   #saveCookies(api) {
     try {
       const fresh = api.getAppState()
+      if (this.id && !fresh.some((c) => c.key === "c_user" && String(c.value) === this.id)) return
       if (Array.isArray(fresh) && fresh.some((c) => c.key === 'c_user') && fresh.some((c) => c.key === 'xs')) {
         kvSet(this.appKey, encrypt(JSON.stringify(fresh))).catch(() => {})
       }
@@ -362,7 +368,9 @@ export class Bot {
   }
 
   #retryLater(appState, why) {
+    clearTimeout(this.retryTimer)
     this.disconnect().then(() => {
+      clearTimeout(this.retryTimer)
       this.retries += 1
       this.state = 'reconnecting'
       this.detail = String(why).slice(0, 120)
@@ -410,5 +418,35 @@ export class Bot {
       console.log(`[bot] command error: ${e?.message || e}`)
       await reply('⚠️ Something went wrong with that command.').catch(() => {})
     }
+  }
+
+  // One login at a time per account. Two logins of the same account side by side made Facebook list the
+  // same device twice. A request that waits in line is skipped when a newer one arrives.
+  connect(appState) {
+    const want = (this.wantSeq = (this.wantSeq || 0) + 1)
+    this.loginChain = (this.loginChain || Promise.resolve())
+      .catch(() => {})
+      .then(() => (want === this.wantSeq ? this.connectNow(appState) : undefined))
+    return this.loginChain
+  }
+
+  // Cookies of another Facebook account are never used by this account.
+  #cookiesAreOtherAccount(appState) {
+    if (!this.id || !Array.isArray(appState)) return false
+    const c = appState.find((x) => (x.key ?? x.name) === 'c_user')
+    if (c && String(c.value) === this.id) return false
+    this.state = 'cookies-invalid'
+    this.detail = 'These cookies belong to a different Facebook account, so they were not used.'
+    console.log(`[bot ${this.id}] refused cookies of another account`)
+    return true
+  }
+
+  #wrongAccount() {
+    if (!this.id || this.ownID === this.id) return false
+    console.log(`[bot ${this.id}] logged in as ${this.ownID} instead: refused`)
+    this.disconnect()
+    this.state = 'cookies-invalid'
+    this.detail = 'Facebook logged in as a different account than this one, so the login was refused.'
+    return true
   }
 }
