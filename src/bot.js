@@ -70,6 +70,7 @@ export class Bot {
     this.cps = cps || new CpStore() // saved messages (+CPSave); accounts.js shares one store between all accounts
     this.name = name || '' // display name of the connected Facebook account (shown on the dashboard)
     this.nameCache = new Map() // threadID -> { name, at }
+    this.seenThreads = new Map() // threadID -> { isGroup } for chats with live activity (fallback chat list)
     this.watchdogTimer = null
     this.stateSeen = { state: null, since: now() }
   }
@@ -170,7 +171,7 @@ export class Bot {
           for (let attempt = 0; ; attempt++) {
             try {
               list = await new Promise((resolve, reject) =>
-                api.getThreadList(50, before, [tag], (err, l) => (err ? reject(err instanceof Error ? err : new Error(err.error || JSON.stringify(err))) : resolve(l || [])))
+                api.getThreadList([50, 20, 10][attempt], before, [tag], (err, l) => (err ? reject(err instanceof Error ? err : new Error(err.error || JSON.stringify(err))) : resolve(l || [])))
               )
               break
             } catch (e) {
@@ -179,7 +180,13 @@ export class Bot {
             }
           }
         } catch (e) {
-          if (tag === 'INBOX' && byId.size === 0) throw e // inbox failing means nothing worked
+          console.log(`[bot ${this.id}] getThreadList(${tag}) failed: ${String(e?.message || e).slice(0, 300)}`)
+          if (tag === 'INBOX' && byId.size === 0) {
+            // Facebook refuses the chat list for this account: fall back to the chats seen live since connecting
+            for (const [id, t] of this.seenThreads) byId.set(id, { threadID: id, name: this.nameCache.get(id)?.name || '', isGroup: t.isGroup, memberCount: undefined })
+            if (byId.size) { console.log(`[bot ${this.id}] using ${byId.size} chats seen live instead`); break }
+            throw e
+          }
           break // archived list is best-effort
         }
         const fresh = list.filter((t) => t && t.threadID && !byId.has(String(t.threadID)))
@@ -341,6 +348,10 @@ export class Bot {
     this.stopListening = api.listenMqtt((err, event) => {
       if (mySession !== this.session) return
       if (err) return this.#onListenError(err, appState)
+      if (event?.threadID && (event.type === 'message' || event.type === 'message_reply')) {
+        this.seenThreads.set(String(event.threadID), { isGroup: event.isGroup === true })
+        if (this.seenThreads.size > 300) this.seenThreads.delete(this.seenThreads.keys().next().value)
+      }
       this.#onEvent(event).catch((e) => console.log(`[bot] event error: ${e?.message || e}`))
     })
 
