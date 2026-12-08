@@ -177,6 +177,11 @@ export class Bot {
     return [...byId.values()]
   }
 
+  // Every chat a broadcast may go to (your own "message yourself" chat is left out).
+  async listTargets() {
+    return (await this.listThreads(2000)).filter((t) => t.threadID !== this.ownID)
+  }
+
   // Safety net: if the bot sits in "connecting"/"reconnecting" for too long, start a fresh connection attempt.
   startWatchdog(everyMs = 60_000, stuckMs = 10 * 60_000) {
     clearInterval(this.watchdogTimer)

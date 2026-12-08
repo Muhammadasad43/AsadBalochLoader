@@ -1,4 +1,4 @@
-// Running convos (repeat a message) and scheduled messages. Both survive restarts (stored via storage.js).
+// Running convos (repeat a message), scheduled messages and broadcasts. All survive restarts (stored via storage.js).
 
 import { kvGet, kvSet } from './storage.js'
 import { formatDelay, formatWhen } from './time.js'
@@ -12,14 +12,25 @@ export const MIN_DELAY_MS = envNum('MIN_DELAY_MS', 1000)
 export const MAX_DELAY_MS = 24 * 60 * 60 * 1000
 const MAX_CONVOS = envNum('MAX_CONVOS', 5)
 const MAX_SCHEDULES = envNum('MAX_SCHEDULES', 50)
+const MAX_BROADCASTS = envNum('MAX_BROADCASTS', 3)
+// Broadcasts send to many chats, so they are paced: one message per gap, shared by all running broadcasts.
+export const BROADCAST_GAP_MS = Math.max(1000, envNum('BROADCAST_GAP_MS', 5000))
+const BROADCAST_FAIL_STREAK = 10 // this many rejected sends in a row = Facebook is blocking us: stop
+export const SCOPE_LABEL = { all: 'All chats', inbox: 'Inbox chats', groups: 'Groups' }
 const FAIL_STOP_MS = 10 * 60 * 1000
 const MISSED_AFTER_MS = 10 * 60 * 1000
 const MAX_TIMER_MS = 2 ** 31 - 1
 
 export class JobEngine {
   // send(threadID, text) must return a promise and throw when not connected
-  constructor({ send }) {
+  // listThreads() returns every chat [{ threadID, isGroup, … }] (used by broadcasts)
+  constructor({ send, listThreads }) {
     this.send = send
+    this.listThreads = listThreads
+    this.broadcasts = new Map()
+    this.nextBroadcast = 1
+    this.nextSlot = 0 // earliest time the next broadcast message may go out
+    this.gapMs = BROADCAST_GAP_MS
     this.convos = new Map()
     this.schedules = new Map()
     this.nextConvo = 1
@@ -33,6 +44,8 @@ export class JobEngine {
       nextSchedule: this.nextSchedule,
       convos: [...this.convos.values()].map(({ id, thread, text, delayMs, startAt, origin }) => ({ id, thread, text, delayMs, startAt, origin })),
       schedules: [...this.schedules.values()].map(({ id, thread, text, at, origin }) => ({ id, thread, text, at, origin })),
+      nextBroadcast: this.nextBroadcast,
+      broadcasts: [...this.broadcasts.values()].map(({ id, scope, mode, text, delayMs, startAt, origin, sent, failed, rounds, pending, roundTotal, roundDone }) => ({ id, scope, mode, text, delayMs, startAt, origin, sent, failed, rounds, pending, roundTotal, roundDone })),
     }
     try {
       await kvSet('jobs', JSON.stringify(state))
@@ -68,9 +81,19 @@ export class JobEngine {
         this.#armSchedule(job, 4000 + i++ * 700)
       }
     }
+    this.nextBroadcast = state.nextBroadcast || 1
+    for (const b of state.broadcasts || []) {
+      const job = this.#newBroadcast(b)
+      if (!job.pending && job.mode === 'once' && Date.now() - job.startAt > MISSED_AFTER_MS) {
+        setTimeout(() => this.#tell(job.origin, `⚠️ Broadcast ${job.id} was missed (the bot was offline at ${formatWhen(job.startAt)}). Nothing was sent.`), 8000)
+        continue
+      }
+      this.broadcasts.set(job.id, job)
+      this.#armBroadcast(job, 4000 + i++ * 700)
+    }
     await this.#save()
-    if (this.convos.size || this.schedules.size) {
-      console.log(`[jobs] restored ${this.convos.size} convo(s), ${this.schedules.size} scheduled message(s)`)
+    if (this.convos.size || this.schedules.size || this.broadcasts.size) {
+      console.log(`[jobs] restored ${this.convos.size} convo(s), ${this.schedules.size} scheduled message(s), ${this.broadcasts.size} broadcast(s)`)
     }
   }
 
@@ -193,6 +216,147 @@ export class JobEngine {
     return list
   }
 
+  // ── broadcasts ──────────────────────────────────────────────────────
+  // One message to many chats (scope: all | inbox | groups). mode "once" = a single round, "convo" = a round every delayMs.
+  // The list of chats is read when each round starts, so new chats are included.
+  #newBroadcast(b) {
+    return {
+      id: b.id, scope: SCOPE_LABEL[b.scope] ? b.scope : 'all', mode: b.mode === 'convo' ? 'convo' : 'once', text: b.text, delayMs: b.delayMs || 0,
+      startAt: b.startAt, origin: String(b.origin), sent: b.sent || 0, failed: b.failed || 0, rounds: b.rounds || 0,
+      pending: Array.isArray(b.pending) ? b.pending.map(String) : null, roundTotal: b.roundTotal || 0, roundDone: b.roundDone || 0,
+      timer: null, stopped: false, halted: false, running: false, failSince: 0, streak: 0, lastErr: null,
+    }
+  }
+
+  async targets(scope) {
+    if (!this.listThreads) throw new Error('the chat list is not available')
+    const all = await this.listThreads()
+    return all.filter((t) => (scope === 'groups' ? t.isGroup : scope === 'inbox' ? !t.isGroup : true))
+  }
+
+  async addBroadcast({ scope, text, mode, delayMs, startAt, origin }) {
+    if (this.broadcasts.size >= MAX_BROADCASTS) return { error: `You already have ${this.broadcasts.size} broadcasts running (limit ${MAX_BROADCASTS}). Stop one first.` }
+    const job = this.#newBroadcast({ id: this.nextBroadcast++, scope, text, mode, delayMs, startAt, origin })
+    this.broadcasts.set(job.id, job)
+    this.#armBroadcast(job, Math.max(0, startAt - Date.now()))
+    await this.#save()
+    return { job }
+  }
+
+  #armBroadcast(b, wait) {
+    clearTimeout(b.timer)
+    b.timer = setTimeout(() => {
+      this.#runBroadcast(b).catch((e) => console.log(`[broadcast ${b.id}] error: ${e?.message || e}`))
+    }, Math.min(wait, MAX_TIMER_MS))
+  }
+
+  // waits (in short steps, so a stop is noticed quickly) for this broadcast's turn to send
+  async #slot(b) {
+    const at = Math.max(Date.now(), this.nextSlot)
+    this.nextSlot = at + this.gapMs
+    await this.#nap(b, at - Date.now())
+  }
+
+  async #nap(b, ms) {
+    const end = Date.now() + ms
+    while (!b.stopped && !b.halted) {
+      const left = end - Date.now()
+      if (left <= 0) return
+      await new Promise((r) => setTimeout(r, Math.min(left, 1000)))
+    }
+  }
+
+  async #endBroadcast(b, note) {
+    b.stopped = true
+    clearTimeout(b.timer)
+    this.broadcasts.delete(b.id)
+    await this.#save()
+    if (note) await this.#tell(b.origin, note)
+  }
+
+  async #runBroadcast(b) {
+    if (b.stopped || b.halted || b.running) return
+    const left = b.startAt - Date.now()
+    if (left > 1000) return this.#armBroadcast(b, left) // long wait: the timer was capped, keep waiting
+    b.running = true
+    try {
+      const began = Date.now()
+      if (!b.pending) {
+        let list
+        try {
+          list = await this.targets(b.scope)
+        } catch (e) {
+          b.lastErr = String(e?.message || e)
+          if (!b.failSince) b.failSince = Date.now()
+          console.log(`[broadcast ${b.id}] could not load the chats: ${b.lastErr}`)
+          if (Date.now() - b.failSince > FAIL_STOP_MS) return await this.#endBroadcast(b, `🛑 Broadcast ${b.id} stopped: could not load your chats for 10 minutes (${b.lastErr}).`)
+          return this.#armBroadcast(b, 30_000)
+        }
+        if (b.stopped || b.halted) return
+        b.failSince = 0
+        b.pending = list.map((t) => String(t.threadID))
+        b.roundTotal = b.pending.length
+        b.roundDone = 0
+        await this.#save()
+      }
+      while (b.pending.length && !b.stopped && !b.halted) {
+        await this.#slot(b)
+        if (b.stopped || b.halted) return
+        try {
+          await this.send(b.pending[0], b.text)
+          b.sent += 1
+          b.roundDone += 1
+          b.pending.shift()
+          b.failSince = 0
+          b.streak = 0
+          b.lastErr = null
+        } catch (e) {
+          const msg = String(e?.message || e)
+          b.lastErr = msg
+          if (/not connected/i.test(msg)) {
+            // connection problem, not this chat's fault: wait and try the same chat again
+            if (!b.failSince) b.failSince = Date.now()
+            console.log(`[broadcast ${b.id}] waiting for Facebook: ${msg}`)
+            if (Date.now() - b.failSince > FAIL_STOP_MS) return await this.#endBroadcast(b, `🛑 Broadcast ${b.id} stopped: not connected to Facebook for 10 minutes. ${b.sent} sent so far.`)
+            await this.#nap(b, 15_000)
+            continue
+          }
+          console.log(`[broadcast ${b.id}] could not send to ${b.pending[0]}: ${msg.slice(0, 120)}`)
+          b.failed += 1
+          b.roundDone += 1
+          b.pending.shift()
+          b.streak += 1
+          if (b.streak >= BROADCAST_FAIL_STREAK) {
+            return await this.#endBroadcast(b, `🛑 Broadcast ${b.id} stopped: Facebook rejected ${BROADCAST_FAIL_STREAK} messages in a row (${msg.slice(0, 100)}). ${b.sent} sent so far.`)
+          }
+        }
+        await this.#save()
+      }
+      if (b.stopped || b.halted) return
+      b.rounds += 1
+      b.pending = null
+      if (b.mode === 'once') {
+        return await this.#endBroadcast(b, `✅ Broadcast ${b.id} finished: ${b.sent} sent${b.failed ? `, ${b.failed} failed` : ''}.`)
+      }
+      b.startAt = Math.max(began + b.delayMs, Date.now() + 100)
+      await this.#save()
+      this.#armBroadcast(b, b.startAt - Date.now())
+    } finally {
+      b.running = false
+    }
+  }
+
+  async stopBroadcast(which) {
+    const list = which === 'all' ? [...this.broadcasts.values()] : [this.broadcasts.get(Number(which))].filter(Boolean)
+    for (const b of list) {
+      b.stopped = true
+      clearTimeout(b.timer)
+      this.broadcasts.delete(b.id)
+    }
+    if (list.length) await this.#save()
+    return list
+  }
+
   // ── status text ─────────────────────────────────────────────────────
   // names: { threadID: "chat name" } (looked up by the caller)
   convoStatus(names = {}) {
@@ -221,7 +385,30 @@ export class JobEngine {
       .join('\n\n')
   }
 
+  broadcastStatus() {
+    if (!this.broadcasts.size) return 'No broadcasts running.'
+    return [...this.broadcasts.values()]
+      .sort((a, b) => a.id - b.id)
+      .map((b) => {
+        const waiting = !b.pending && b.startAt > Date.now()
+        const state = b.pending ? `sending • ${b.roundDone}/${b.roundTotal} this round` : waiting ? (b.rounds ? 'waiting for the next round' : 'waiting to start') : 'starting'
+        return (
+          `${bold(`Broadcast ${b.id}`)}\n` +
+          `To: ${SCOPE_LABEL[b.scope]}\n` +
+          `Message: ${preview(b.text)}\n` +
+          `${b.mode === 'convo' ? `Mode: repeating every ${formatDelay(b.delayMs)}` : 'Mode: one time'}\n` +
+          `${b.rounds ? 'Next' : 'Time'}: ${formatWhen(b.startAt)}\n` +
+          `Status: ${state} • ${b.sent} sent total${b.failed ? ` • ${b.failed} failed` : ''}${b.failSince ? ' • ⚠️ retrying' : ''}`
+        )
+      })
+      .join('\n\n')
+  }
+
   shutdown() {
+    for (const b of this.broadcasts.values()) {
+      b.halted = true
+      clearTimeout(b.timer)
+    }
     for (const c of this.convos.values()) clearTimeout(c.timer)
     for (const s of this.schedules.values()) clearTimeout(s.timer)
   }

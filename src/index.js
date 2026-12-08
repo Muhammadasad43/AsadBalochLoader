@@ -10,7 +10,7 @@ const PORT = Number(process.env.PORT) || 3000
 await initStorage()
 
 const bot = new Bot()
-const engine = new JobEngine({ send: (thread, text) => bot.send(thread, text) })
+const engine = new JobEngine({ send: (thread, text) => bot.send(thread, text), listThreads: () => bot.listTargets() })
 bot.engine = engine
 
 // tell the owner (in their own Messenger inbox) when the database is lost or comes back

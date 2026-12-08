@@ -4,6 +4,9 @@
 //   +Convo Status / +Stop Convo1 / +Stop Convo all
 //   +Scheduler [ID] "message" <time>          send once, later
 //   +Scheduler Status / +Stop Scheduler1 / +Stop Scheduler all
+//   +BroadCast [inbox|groups|all] 1 "message" [time]          send to many chats once
+//   +BroadCast [inbox|groups|all] convo "message" <delay> [time]   send to many chats again and again
+//   +BroadCast Status / +Stop Broadcast1 / +Stop Broadcast all
 //   +CPSave Name > text / +CPEdit Name > text / +CPUnsave Name / +CPList    saved messages: use Name instead of "message"
 //   +ChatGPT <question> / +ChatGPT reset
 //   +TakeGroupID                              list your groups (name, members, ID)
@@ -12,7 +15,7 @@
 //   +Help
 
 import { parseDelay, parseWhen, formatDelay, formatWhen } from './time.js'
-import { MIN_DELAY_MS, MAX_DELAY_MS } from './jobs.js'
+import { MIN_DELAY_MS, MAX_DELAY_MS, SCOPE_LABEL } from './jobs.js'
 import { askChatGPT, resetChat } from './chatgpt.js'
 import { bold } from './format.js'
 import { checkTextLong as checkText, CP_MAX_CHARS } from './cplong.js'
@@ -38,6 +41,12 @@ export function helpText(p = DEFAULT_PREFIX) {
     `${p}Scheduler Status`,
     `${p}Stop Scheduler1 · ${p}Stop Scheduler all`,
     '',
+    `📣 ${bold('Broadcast')}`,
+    `${p}BroadCast [inbox|groups|all] 1 "message" [time]`,
+    `${p}BroadCast [inbox|groups|all] convo "message" <delay> [time]`,
+    `${p}BroadCast Status`,
+    `${p}Stop Broadcast1 · ${p}Stop Broadcast all`,
+    '',
     `📋 ${bold('Saved messages')}`,
     `${p}CPSave Name > text`,
     `${p}CPEdit Name > text`,
@@ -58,6 +67,7 @@ export function helpText(p = DEFAULT_PREFIX) {
     `🕒 ${bold('Formats')}`,
     'Delay: 5s · 2min · 1h',
     'Time: 3:26PM · 3:26PM 30-Dec (PKT)',
+    'Broadcast to: inbox (people) · groups · all (default)',
     '[ ] = optional · Name = a saved message',
   ].join('\n')
 }
@@ -159,6 +169,39 @@ export function parseSchedulerArgs(rest, nowMs = Date.now(), prefix = '+', looku
   if (w.error) return { error: w.error }
   if (w.ms <= nowMs) return { error: 'That time has already passed.' }
   return { target: t.target, text: t.text, at: w.ms, shifted: w.shifted }
+}
+
+// +BroadCast [inbox|groups|all] 1 "message" [time]   or   +BroadCast [inbox|groups|all] convo "message" <delay> [time]
+export function parseBroadcastArgs(rest, nowMs = Date.now(), prefix = '+', lookup) {
+  let r = rest.trim()
+  let scope = 'all'
+  let m = r.match(/^(inbox|chats?|people|dms?|groups?|all)(?=\s)\s*/i)
+  if (m) {
+    const w = m[1].toLowerCase()
+    scope = w.startsWith('group') ? 'groups' : w === 'all' ? 'all' : 'inbox'
+    r = r.slice(m[0].length)
+  }
+  m = r.match(/^(1|once|single|convo)(?=\s)\s*/i)
+  if (!m) return { error: 'After BroadCast say how often: 1 (one time) or convo (repeat).' }
+  const mode = m[1].toLowerCase() === 'convo' ? 'convo' : 'once'
+  r = r.slice(m[0].length)
+  const noId = { error: 'A broadcast goes to all your chats, so do not give an ID. Use inbox, groups or all.' }
+
+  if (mode === 'convo') {
+    const p = parseConvoArgs(r, nowMs, prefix, lookup)
+    if (p.error) return p
+    if (p.target) return noId
+    return { scope, mode, text: p.text, delayMs: p.delayMs, startAt: p.startAt, shifted: p.shifted, immediate: p.immediate }
+  }
+  const t = takeTargetAndMessage(r, prefix, lookup)
+  if (t.error) return t
+  if (t.target) return noId
+  const timeStr = stripBrackets(t.after)
+  if (!timeStr) return { scope, mode, text: t.text, delayMs: 0, startAt: nowMs, shifted: false, immediate: true }
+  const w = parseWhen(timeStr, nowMs)
+  if (w.error) return { error: w.error }
+  if (w.ms <= nowMs) return { error: 'That start time has already passed.' }
+  return { scope, mode, text: t.text, delayMs: 0, startAt: w.ms, shifted: w.shifted, immediate: false }
 }
 
 const shiftNote = (shifted) => (shifted ? ' (tomorrow, because that time has passed today)' : '')
@@ -275,6 +318,43 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (!m[1]) return await reply(`Say which one: ${P}Stop Scheduler1 (see ${P}Scheduler Status), or ${P}Stop Scheduler all.`), true
     const gone = await engine.stopSchedule(m[1].toLowerCase())
     await reply(gone.length ? `🛑 ${bold('Cancelled')} ${gone.map((s) => `Scheduler ${s.id}`).join(', ')}.` : `No scheduled Scheduler ${m[1]}.`)
+  } else if (/^\+\s*broad\s*cast\s*status\s*$/i.test(T)) {
+    await reply(engine.broadcastStatus())
+  } else if ((m = T.match(/^\+\s*stop\s*broad\s*cast\s*#?\s*(\d+|all)?\s*$/i))) {
+    if (!m[1]) return await reply(`Say which one: ${P}Stop Broadcast1 (see ${P}BroadCast Status), or ${P}Stop Broadcast all.`), true
+    const gone = await engine.stopBroadcast(m[1].toLowerCase())
+    await reply(gone.length ? `🛑 ${bold('Stopped')} ${gone.map((b) => `Broadcast ${b.id} (${b.sent} sent)`).join(', ')}.` : `No running Broadcast ${m[1]}.`)
+  } else if (/^\+\s*broad\s*cast\b/i.test(T)) {
+    const rest = T.replace(/^\+\s*broad\s*cast/i, '').trim()
+    if (!rest || /^help$/i.test(rest)) return await reply(helpText(P)), true
+    let lookup
+    if (cps) {
+      try {
+        await cps.ready()
+        lookup = (n) => cps.get(n)
+      } catch (e) {
+        return await reply(`⚠️ Could not load your saved messages: ${String(e?.message || e).slice(0, 120)}`), true
+      }
+    }
+    const p = parseBroadcastArgs(rest, nowMs, P, lookup)
+    if (p.error) return await reply(`⚠️ ${p.error}\n\nExamples:\n${P}BroadCast 1 "Hello" 3:26PM\n${P}BroadCast groups convo "Hello" 40s`), true
+    let count
+    try {
+      count = (await engine.targets(p.scope)).length
+    } catch (e) {
+      return await reply(`⚠️ Could not load your chats: ${String(e?.message || e).slice(0, 150)}`), true
+    }
+    if (!count) return await reply('⚠️ There are no chats to send to for that choice.'), true
+    const r = await engine.addBroadcast({ scope: p.scope, text: p.text, mode: p.mode, delayMs: p.delayMs, startAt: p.startAt, origin: threadID })
+    if (r.error) return await reply(`⚠️ ${r.error}`), true
+    const j = r.job
+    const gap = engine.gapMs || 5000
+    await reply(
+      `✅ ${bold(`Broadcast ${j.id} ${p.immediate ? 'started' : 'set'}`)}\nTo: ${SCOPE_LABEL[j.scope]} (${count})\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
+        `${j.mode === 'convo' ? `Mode: repeating\nDelay: ${formatDelay(j.delayMs)}` : 'Mode: one time'}\n` +
+        `Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n` +
+        `Pace: 1 message per ${formatDelay(gap)} (about ${formatDelay(count * gap)} per round)\n\nStop it with ${P}Stop Broadcast${j.id}`
+    )
   } else if (/^\+\s*convo\b/i.test(T)) {
     const rest = T.replace(/^\+\s*convo/i, '').trim()
     if (!rest || /^help$/i.test(rest)) return await reply(helpText(P)), true
