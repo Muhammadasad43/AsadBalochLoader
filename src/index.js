@@ -1,6 +1,6 @@
 // LowfixBaloch Nexus — entry point.
 import { initStorage, onStorageChange } from './storage.js'
-import { Bot } from './bot.js'
+import { AccountManager } from './accounts.js'
 import { JobEngine } from './jobs.js'
 import { createServer } from './server.js'
 import { startKeepAlive } from './keepalive.js'
@@ -9,32 +9,36 @@ const PORT = Number(process.env.PORT) || 3000
 
 await initStorage()
 
-const bot = new Bot()
-const engine = new JobEngine({ send: (thread, text) => bot.send(thread, text), listThreads: () => bot.listTargets() })
-bot.engine = engine
+// One engine for all accounts; every job remembers which account it belongs to.
+const manager = new AccountManager()
+const engine = new JobEngine({
+  send: (thread, text, account) => manager.send(account, thread, text),
+  listThreads: (account) => manager.listTargets(account),
+})
+manager.engine = engine
 
-// tell the owner (in their own Messenger inbox) when the database is lost or comes back
+// tell every connected account (in its own Messenger inbox) when the database is lost or comes back
 onStorageChange(({ mode, reason }) => {
   if (mode === 'memory') {
-    bot.notifyOwner(`⚠️ The database is not reachable (${reason}). The bot keeps running from memory: convos, schedules, saved messages and settings still work, but changes are only kept until the next restart. I keep retrying the database.`)
+    manager.notifyAll(`⚠️ The database is not reachable (${reason}). The bot keeps running from memory: convos, schedules, saved messages and settings still work, but changes are only kept until the next restart. I keep retrying the database.`)
   } else if (mode === 'database') {
-    bot.notifyOwner('✅ The database is back. Everything saved while it was down has been written to it.')
+    manager.notifyAll('✅ The database is back. Everything saved while it was down has been written to it.')
   }
 })
 
-const server = createServer(bot)
+const server = createServer(manager)
 server.listen(PORT, '0.0.0.0', () => console.log(`[server] LowfixBaloch Nexus listening on ${PORT}`))
 
 await engine.load()
-bot.start().catch((e) => console.log(`[bot] start error: ${e?.message || e}`))
-bot.startWatchdog()
+manager.start().catch((e) => console.log(`[accounts] start error: ${e?.message || e}`))
+manager.startWatchdog()
 startKeepAlive()
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     console.log(`[server] ${sig}: shutting down`)
     engine.shutdown()
-    bot.disconnect().finally(() => server.close(() => process.exit(0)))
+    manager.disconnectAll().finally(() => server.close(() => process.exit(0)))
     setTimeout(() => process.exit(0), 4000).unref()
   })
 }

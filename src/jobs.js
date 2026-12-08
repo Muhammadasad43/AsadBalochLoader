@@ -4,6 +4,8 @@ import { kvGet, kvSet } from './storage.js'
 import { formatDelay, formatWhen } from './time.js'
 import { bold } from './format.js'
 
+const acct = (a) => (a ? String(a) : null) // the Facebook account a job belongs to (null = before accounts existed)
+
 const envNum = (name, dflt) => {
   const n = Number(process.env[name])
   return Number.isFinite(n) && n >= 0 ? n : dflt
@@ -29,7 +31,7 @@ export class JobEngine {
     this.listThreads = listThreads
     this.broadcasts = new Map()
     this.nextBroadcast = 1
-    this.nextSlot = 0 // earliest time the next broadcast message may go out
+    this.nextSlots = new Map() // per account: earliest time its next broadcast message may go out
     this.gapMs = BROADCAST_GAP_MS
     this.convos = new Map()
     this.schedules = new Map()
@@ -42,10 +44,10 @@ export class JobEngine {
     const state = {
       nextConvo: this.nextConvo,
       nextSchedule: this.nextSchedule,
-      convos: [...this.convos.values()].map(({ id, thread, text, delayMs, startAt, origin }) => ({ id, thread, text, delayMs, startAt, origin })),
-      schedules: [...this.schedules.values()].map(({ id, thread, text, at, origin }) => ({ id, thread, text, at, origin })),
+      convos: [...this.convos.values()].map(({ id, thread, text, delayMs, startAt, origin, account }) => ({ id, thread, text, delayMs, startAt, origin, account })),
+      schedules: [...this.schedules.values()].map(({ id, thread, text, at, origin, account }) => ({ id, thread, text, at, origin, account })),
       nextBroadcast: this.nextBroadcast,
-      broadcasts: [...this.broadcasts.values()].map(({ id, scope, mode, text, delayMs, startAt, origin, sent, failed, rounds, pending, roundTotal, roundDone }) => ({ id, scope, mode, text, delayMs, startAt, origin, sent, failed, rounds, pending, roundTotal, roundDone })),
+      broadcasts: [...this.broadcasts.values()].map(({ id, scope, mode, text, delayMs, startAt, origin, account, sent, failed, rounds, pending, roundTotal, roundDone }) => ({ id, scope, mode, text, delayMs, startAt, origin, account, sent, failed, rounds, pending, roundTotal, roundDone })),
     }
     try {
       await kvSet('jobs', JSON.stringify(state))
@@ -72,11 +74,11 @@ export class JobEngine {
       this.#armConvo(job, 4000 + i++ * 700) // let the Facebook connection come up first
     }
     for (const s of state.schedules || []) {
-      const job = { ...s, timer: null, stopped: false, tries: 0 }
+      const job = { ...s, account: acct(s.account), timer: null, stopped: false, tries: 0 }
       this.schedules.set(job.id, job)
       if (Date.now() - job.at > MISSED_AFTER_MS) {
         this.schedules.delete(job.id)
-        setTimeout(() => this.#tell(job.origin, `⚠️ Scheduler ${job.id} was missed (the bot was offline at ${formatWhen(job.at)}). Nothing was sent.`), 8000)
+        setTimeout(() => this.#tell(job.origin, `⚠️ Scheduler ${job.id} was missed (the bot was offline at ${formatWhen(job.at)}). Nothing was sent.`, job.account), 8000)
       } else {
         this.#armSchedule(job, 4000 + i++ * 700)
       }
@@ -85,7 +87,7 @@ export class JobEngine {
     for (const b of state.broadcasts || []) {
       const job = this.#newBroadcast(b)
       if (!job.pending && job.mode === 'once' && Date.now() - job.startAt > MISSED_AFTER_MS) {
-        setTimeout(() => this.#tell(job.origin, `⚠️ Broadcast ${job.id} was missed (the bot was offline at ${formatWhen(job.startAt)}). Nothing was sent.`), 8000)
+        setTimeout(() => this.#tell(job.origin, `⚠️ Broadcast ${job.id} was missed (the bot was offline at ${formatWhen(job.startAt)}). Nothing was sent.`, job.account), 8000)
         continue
       }
       this.broadcasts.set(job.id, job)
@@ -97,9 +99,9 @@ export class JobEngine {
     }
   }
 
-  async #tell(thread, text) {
+  async #tell(thread, text, account) {
     try {
-      await this.send(thread, text)
+      await this.send(thread, text, account)
     } catch {
       /* the chat is unreachable: nothing more to do */
     }
@@ -107,12 +109,19 @@ export class JobEngine {
 
   // ── convos ──────────────────────────────────────────────────────────
   #newConvo(c) {
-    return { id: c.id, thread: String(c.thread), text: c.text, delayMs: c.delayMs, startAt: c.startAt, origin: String(c.origin || c.thread), sent: 0, timer: null, stopped: false, failSince: 0, lastErr: null }
+    return { id: c.id, thread: String(c.thread), text: c.text, delayMs: c.delayMs, startAt: c.startAt, origin: String(c.origin || c.thread), account: acct(c.account), sent: 0, timer: null, stopped: false, failSince: 0, lastErr: null }
   }
 
-  async addConvo({ thread, text, delayMs, startAt, origin }) {
-    if (this.convos.size >= MAX_CONVOS) return { error: `You already have ${this.convos.size} convos running (limit ${MAX_CONVOS}). Stop one first.` }
-    const job = this.#newConvo({ id: this.nextConvo++, thread, text, delayMs, startAt, origin })
+  // The jobs of one account (an account never sees or controls another account's jobs).
+  #mine(map, account) {
+    const a = acct(account)
+    return [...map.values()].filter((j) => j.account === a)
+  }
+
+  async addConvo({ thread, text, delayMs, startAt, origin, account }) {
+    const mine = this.#mine(this.convos, account).length
+    if (mine >= MAX_CONVOS) return { error: `You already have ${mine} convos running (limit ${MAX_CONVOS}). Stop one first.` }
+    const job = this.#newConvo({ id: this.nextConvo++, thread, text, delayMs, startAt, origin, account })
     this.convos.set(job.id, job)
     this.#armConvo(job, Math.max(0, startAt - Date.now()))
     await this.#save()
@@ -131,7 +140,7 @@ export class JobEngine {
     if (c.startAt - Date.now() > 1000) return this.#armConvo(c, c.startAt - Date.now()) // started early by a long timer
     const began = Date.now()
     try {
-      await this.send(c.thread, c.text)
+      await this.send(c.thread, c.text, c.account)
       c.sent += 1
       c.failSince = 0
       c.lastErr = null
@@ -142,7 +151,7 @@ export class JobEngine {
       if (began - c.failSince > FAIL_STOP_MS) {
         this.#dropConvo(c)
         await this.#save()
-        await this.#tell(c.origin, `🛑 Convo ${c.id} stopped: it could not send for 10 minutes (${c.lastErr}).`)
+        await this.#tell(c.origin, `🛑 Convo ${c.id} stopped: it could not send for 10 minutes (${c.lastErr}).`, c.account)
         return
       }
     }
@@ -157,17 +166,18 @@ export class JobEngine {
     this.convos.delete(c.id)
   }
 
-  async stopConvo(which) {
-    const list = which === 'all' ? [...this.convos.values()] : [this.convos.get(Number(which))].filter(Boolean)
+  async stopConvo(which, account) {
+    const a = acct(account)
+    const list = which === 'all' ? this.#mine(this.convos, a) : [this.convos.get(Number(which))].filter((c) => c && c.account === a)
     for (const c of list) this.#dropConvo(c)
     if (list.length) await this.#save()
     return list
   }
 
   // ── scheduled messages ──────────────────────────────────────────────
-  async addSchedule({ thread, text, at, origin }) {
-    if (this.schedules.size >= MAX_SCHEDULES) return { error: `Too many scheduled messages (limit ${MAX_SCHEDULES}).` }
-    const job = { id: this.nextSchedule++, thread: String(thread), text, at, origin: String(origin || thread), timer: null, stopped: false, tries: 0 }
+  async addSchedule({ thread, text, at, origin, account }) {
+    if (this.#mine(this.schedules, account).length >= MAX_SCHEDULES) return { error: `Too many scheduled messages (limit ${MAX_SCHEDULES}).` }
+    const job = { id: this.nextSchedule++, thread: String(thread), text, at, origin: String(origin || thread), account: acct(account), timer: null, stopped: false, tries: 0 }
     this.schedules.set(job.id, job)
     this.#armSchedule(job, Math.max(0, at - Date.now()))
     await this.#save()
@@ -186,7 +196,7 @@ export class JobEngine {
   async #fireSchedule(s) {
     if (s.stopped) return
     try {
-      await this.send(s.thread, s.text)
+      await this.send(s.thread, s.text, s.account)
       s.stopped = true
       this.schedules.delete(s.id)
       await this.#save()
@@ -198,15 +208,16 @@ export class JobEngine {
         s.stopped = true
         this.schedules.delete(s.id)
         await this.#save()
-        await this.#tell(s.origin, `❌ Scheduler ${s.id} could not be sent: ${e?.message || e}`)
+        await this.#tell(s.origin, `❌ Scheduler ${s.id} could not be sent: ${e?.message || e}`, s.account)
         return
       }
       this.#armSchedule(s, 30_000)
     }
   }
 
-  async stopSchedule(which) {
-    const list = which === 'all' ? [...this.schedules.values()] : [this.schedules.get(Number(which))].filter(Boolean)
+  async stopSchedule(which, account) {
+    const a = acct(account)
+    const list = which === 'all' ? this.#mine(this.schedules, a) : [this.schedules.get(Number(which))].filter((s) => s && s.account === a)
     for (const s of list) {
       s.stopped = true
       clearTimeout(s.timer)
@@ -221,22 +232,23 @@ export class JobEngine {
   // The list of chats is read when each round starts, so new chats are included.
   #newBroadcast(b) {
     return {
-      id: b.id, scope: SCOPE_LABEL[b.scope] ? b.scope : 'all', mode: b.mode === 'convo' ? 'convo' : 'once', text: b.text, delayMs: b.delayMs || 0,
+      id: b.id, account: acct(b.account), scope: SCOPE_LABEL[b.scope] ? b.scope : 'all', mode: b.mode === 'convo' ? 'convo' : 'once', text: b.text, delayMs: b.delayMs || 0,
       startAt: b.startAt, origin: String(b.origin), sent: b.sent || 0, failed: b.failed || 0, rounds: b.rounds || 0,
       pending: Array.isArray(b.pending) ? b.pending.map(String) : null, roundTotal: b.roundTotal || 0, roundDone: b.roundDone || 0,
       timer: null, stopped: false, halted: false, running: false, failSince: 0, streak: 0, lastErr: null,
     }
   }
 
-  async targets(scope) {
+  async targets(scope, account) {
     if (!this.listThreads) throw new Error('the chat list is not available')
-    const all = await this.listThreads()
+    const all = await this.listThreads(acct(account))
     return all.filter((t) => (scope === 'groups' ? t.isGroup : scope === 'inbox' ? !t.isGroup : true))
   }
 
-  async addBroadcast({ scope, text, mode, delayMs, startAt, origin }) {
-    if (this.broadcasts.size >= MAX_BROADCASTS) return { error: `You already have ${this.broadcasts.size} broadcasts running (limit ${MAX_BROADCASTS}). Stop one first.` }
-    const job = this.#newBroadcast({ id: this.nextBroadcast++, scope, text, mode, delayMs, startAt, origin })
+  async addBroadcast({ scope, text, mode, delayMs, startAt, origin, account }) {
+    const mine = this.#mine(this.broadcasts, account).length
+    if (mine >= MAX_BROADCASTS) return { error: `You already have ${mine} broadcasts running (limit ${MAX_BROADCASTS}). Stop one first.` }
+    const job = this.#newBroadcast({ id: this.nextBroadcast++, scope, text, mode, delayMs, startAt, origin, account })
     this.broadcasts.set(job.id, job)
     this.#armBroadcast(job, Math.max(0, startAt - Date.now()))
     await this.#save()
@@ -252,8 +264,9 @@ export class JobEngine {
 
   // waits (in short steps, so a stop is noticed quickly) for this broadcast's turn to send
   async #slot(b) {
-    const at = Math.max(Date.now(), this.nextSlot)
-    this.nextSlot = at + this.gapMs
+    const k = b.account || ''
+    const at = Math.max(Date.now(), this.nextSlots.get(k) || 0)
+    this.nextSlots.set(k, at + this.gapMs)
     await this.#nap(b, at - Date.now())
   }
 
@@ -271,7 +284,7 @@ export class JobEngine {
     clearTimeout(b.timer)
     this.broadcasts.delete(b.id)
     await this.#save()
-    if (note) await this.#tell(b.origin, note)
+    if (note) await this.#tell(b.origin, note, b.account)
   }
 
   async #runBroadcast(b) {
@@ -284,7 +297,7 @@ export class JobEngine {
       if (!b.pending) {
         let list
         try {
-          list = await this.targets(b.scope)
+          list = await this.targets(b.scope, b.account)
         } catch (e) {
           b.lastErr = String(e?.message || e)
           if (!b.failSince) b.failSince = Date.now()
@@ -303,7 +316,7 @@ export class JobEngine {
         await this.#slot(b)
         if (b.stopped || b.halted) return
         try {
-          await this.send(b.pending[0], b.text)
+          await this.send(b.pending[0], b.text, b.account)
           b.sent += 1
           b.roundDone += 1
           b.pending.shift()
@@ -346,8 +359,9 @@ export class JobEngine {
     }
   }
 
-  async stopBroadcast(which) {
-    const list = which === 'all' ? [...this.broadcasts.values()] : [this.broadcasts.get(Number(which))].filter(Boolean)
+  async stopBroadcast(which, account) {
+    const a = acct(account)
+    const list = which === 'all' ? this.#mine(this.broadcasts, a) : [this.broadcasts.get(Number(which))].filter((b) => b && b.account === a)
     for (const b of list) {
       b.stopped = true
       clearTimeout(b.timer)
@@ -359,9 +373,10 @@ export class JobEngine {
 
   // ── status text ─────────────────────────────────────────────────────
   // names: { threadID: "chat name" } (looked up by the caller)
-  convoStatus(names = {}) {
-    if (!this.convos.size) return 'No convos running.'
-    return [...this.convos.values()]
+  convoStatus(names = {}, account) {
+    const mine = this.#mine(this.convos, account)
+    if (!mine.length) return 'No convos running.'
+    return mine
       .sort((a, b) => a.id - b.id)
       .map((c) => {
         const waiting = c.startAt > Date.now()
@@ -377,17 +392,19 @@ export class JobEngine {
       .join('\n\n')
   }
 
-  scheduleStatus(names = {}) {
-    if (!this.schedules.size) return 'No scheduled messages.'
-    return [...this.schedules.values()]
+  scheduleStatus(names = {}, account) {
+    const mine = this.#mine(this.schedules, account)
+    if (!mine.length) return 'No scheduled messages.'
+    return mine
       .sort((a, b) => a.id - b.id)
       .map((s) => `${bold(`Scheduler ${s.id}`)}\n${chatLines(s.thread, names)}\nMessage: ${preview(s.text)}\nTime: ${formatWhen(s.at)}`)
       .join('\n\n')
   }
 
-  broadcastStatus() {
-    if (!this.broadcasts.size) return 'No broadcasts running.'
-    return [...this.broadcasts.values()]
+  broadcastStatus(account) {
+    const mine = this.#mine(this.broadcasts, account)
+    if (!mine.length) return 'No broadcasts running.'
+    return mine
       .sort((a, b) => a.id - b.id)
       .map((b) => {
         const waiting = !b.pending && b.startAt > Date.now()
@@ -402,6 +419,64 @@ export class JobEngine {
         )
       })
       .join('\n\n')
+  }
+
+  // ── accounts ────────────────────────────────────────────────────────
+  // The engine as ONE Facebook account sees it: the same methods (so commands.js needs no changes),
+  // but it only lists and controls that account's own jobs.
+  forAccount(account) {
+    const a = acct(account)
+    const e = this
+    const mapOf = (m) => new Map(e.#mine(m, a).map((j) => [j.id, j]))
+    return {
+      get gapMs() { return e.gapMs },
+      get convos() { return mapOf(e.convos) },
+      get schedules() { return mapOf(e.schedules) },
+      get broadcasts() { return mapOf(e.broadcasts) },
+      addConvo: (o) => e.addConvo({ ...o, account: a }),
+      stopConvo: (w) => e.stopConvo(w, a),
+      convoStatus: (n) => e.convoStatus(n, a),
+      addSchedule: (o) => e.addSchedule({ ...o, account: a }),
+      stopSchedule: (w) => e.stopSchedule(w, a),
+      scheduleStatus: (n) => e.scheduleStatus(n, a),
+      addBroadcast: (o) => e.addBroadcast({ ...o, account: a }),
+      stopBroadcast: (w) => e.stopBroadcast(w, a),
+      broadcastStatus: () => e.broadcastStatus(a),
+      targets: (scope) => e.targets(scope, a),
+    }
+  }
+
+  // Jobs saved before accounts existed have no owner: give them to this account.
+  async adoptOrphans(account) {
+    const a = acct(account)
+    if (!a) return 0
+    let n = 0
+    for (const j of [...this.convos.values(), ...this.schedules.values(), ...this.broadcasts.values()]) {
+      if (!j.account) {
+        j.account = a
+        n++
+      }
+    }
+    if (n) await this.#save()
+    return n
+  }
+
+  // An account was disconnected from the dashboard: stop everything it was running.
+  async dropAccount(account) {
+    const a = acct(account)
+    if (!a) return 0
+    let n = 0
+    for (const map of [this.convos, this.schedules, this.broadcasts]) {
+      for (const j of this.#mine(map, a)) {
+        j.stopped = true
+        clearTimeout(j.timer)
+        map.delete(j.id)
+        n++
+      }
+    }
+    this.nextSlots.delete(a)
+    if (n) await this.#save()
+    return n
   }
 
   shutdown() {

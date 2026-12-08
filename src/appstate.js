@@ -1,5 +1,11 @@
 // Turns whatever the user pasted into the appState array that fca-unofficial expects.
 
+// The Facebook user id of a cookie list (its c_user cookie), or null. It identifies the account.
+export function accountIdOf(appState) {
+  const c = Array.isArray(appState) ? appState.find((x) => (x?.key ?? x?.name) === 'c_user' && x.value) : null
+  return c ? String(c.value) : null
+}
+
 export function normalizeAppState(input) {
   let data = input
   if (typeof data === 'string') {

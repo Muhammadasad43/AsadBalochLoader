@@ -44,7 +44,8 @@ const LOGIN_TIMEOUT_MS = Number(process.env.LOGIN_TIMEOUT_MS) || 90_000
 const COOKIE_PROBLEM = /not logged in|checkpoint|login[_ ]blocked|login approval|appstate|c_user/i
 
 export class Bot {
-  constructor({ loginFn, now = Date.now } = {}) {
+  // id = the Facebook user id of this account (set by accounts.js). Without an id the bot uses the old single-account keys.
+  constructor({ loginFn, now = Date.now, id = null, name = '', cps = null, onName = null } = {}) {
     this.loginFn = loginFn || null // lazy: the real library is only loaded when needed
     this.engine = null
     this.api = null
@@ -59,15 +60,24 @@ export class Bot {
     this.saveTimer = null
     this.now = now
     this.prefix = DEFAULT_PREFIX
-    this.cps = new CpStore() // saved messages (+CPSave)
-    this.name = '' // display name of the connected Facebook account (shown on the dashboard)
+    this.id = id ? String(id) : null
+    this.appKey = this.id ? `appstate:${this.id}` : 'appstate' // where this account's (encrypted) cookies are stored
+    this.prefixKey = this.id ? `prefix:${this.id}` : 'prefix'
+    this.onName = onName
+    this.cps = cps || new CpStore() // saved messages (+CPSave); accounts.js shares one store between all accounts
+    this.name = name || '' // display name of the connected Facebook account (shown on the dashboard)
     this.nameCache = new Map() // threadID -> { name, at }
     this.watchdogTimer = null
     this.stateSeen = { state: null, since: now() }
   }
 
   status() {
-    return { state: this.state, detail: this.detail, name: this.name }
+    return { id: this.id, state: this.state, detail: this.detail, name: this.name }
+  }
+
+  #remember(id, info) {
+    this.nameCache.set(id, info)
+    if (this.nameCache.size > 400) this.nameCache.delete(this.nameCache.keys().next().value) // stay small
   }
 
   // Message yourself (your own inbox). Never throws.
@@ -105,7 +115,7 @@ export class Bot {
         if (name && isGroup === null) isGroup = false // only a person can be looked up as a user
       } catch {}
     }
-    if (name || isGroup !== null) this.nameCache.set(id, { name, isGroup, at: this.now() })
+    if (name || isGroup !== null) this.#remember(id, { name, isGroup, at: this.now() })
     return { name, isGroup }
   }
 
@@ -121,7 +131,12 @@ export class Bot {
     new Promise((res, rej) => api.getUserInfo(uid, (err, info) => (err ? rej(err) : res(info))))
       .then((info) => {
         const n = String(info?.[uid]?.name || '').trim()
-        if (n && api === this.api) this.name = n
+        if (n && api === this.api && n !== this.name) {
+          this.name = n
+          try {
+            this.onName?.(n)
+          } catch {}
+        }
       })
       .catch(() => {})
   }
@@ -167,7 +182,7 @@ export class Bot {
             name = other?.name
           }
           byId.set(String(t.threadID), { threadID: String(t.threadID), name: name || '', isGroup, memberCount: ids.length || undefined })
-          if (name) this.nameCache.set(String(t.threadID), { name: String(name).trim(), at: this.now() })
+          if (name) this.#remember(String(t.threadID), { name: String(name).trim(), at: this.now() })
         }
         const last = list[list.length - 1]
         if (!last?.timestamp || list.length < 2) break
@@ -201,10 +216,15 @@ export class Bot {
     this.watchdogTimer.unref?.()
   }
 
+  stopWatchdog() {
+    clearInterval(this.watchdogTimer)
+    this.watchdogTimer = null
+  }
+
   // ── command prefix (saved, so it survives restarts) ─────────────────
   async loadPrefix() {
     try {
-      const p = await kvGet('prefix')
+      const p = await kvGet(this.prefixKey)
       if (p) this.prefix = p
     } catch (e) {
       console.log(`[bot] could not load the prefix: ${e?.message || e}`)
@@ -212,14 +232,14 @@ export class Bot {
   }
 
   async setPrefix(p) {
-    await kvSet('prefix', p)
+    await kvSet(this.prefixKey, p)
     this.prefix = p
   }
 
   // ── life cycle ──────────────────────────────────────────────────────
   async start() {
     await this.loadPrefix()
-    const enc = await kvGet('appstate')
+    const enc = await kvGet(this.appKey)
     if (!enc) {
       this.state = 'no-cookies'
       return
@@ -236,14 +256,14 @@ export class Bot {
   }
 
   async useAppState(appState) {
-    await kvSet('appstate', encrypt(JSON.stringify(appState)))
+    await kvSet(this.appKey, encrypt(JSON.stringify(appState)))
     this.retries = 0
     await this.connect(appState)
   }
 
   async clearCookies() {
     await this.disconnect()
-    await kvDelete('appstate')
+    await kvDelete(this.appKey)
     this.state = 'no-cookies'
     this.detail = ''
     this.name = ''
@@ -324,7 +344,7 @@ export class Bot {
     try {
       const fresh = api.getAppState()
       if (Array.isArray(fresh) && fresh.some((c) => c.key === 'c_user') && fresh.some((c) => c.key === 'xs')) {
-        kvSet('appstate', encrypt(JSON.stringify(fresh))).catch(() => {})
+        kvSet(this.appKey, encrypt(JSON.stringify(fresh))).catch(() => {})
       }
     } catch {}
   }

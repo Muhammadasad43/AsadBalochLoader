@@ -65,3 +65,14 @@ npm install
 ADMIN_PASSWORD=choose-one npm start     # http://localhost:3000
 npm test
 ```
+
+## Several Facebook accounts (Multi-ID)
+
+The bot can be connected to several Facebook accounts at once (default limit 5, change with `MAX_ACCOUNTS`).
+
+* Open the dashboard, enter the **admin password** (asked on every page load), press the big **+**, paste the other account's cookies and press **Connect**.
+* Only the admin can see which accounts are connected (display names), add accounts, or **Disconnect** one (this deletes its cookies and running jobs).
+* Every account works on its own: commands typed from an account run on that account, and its Convo / Scheduler / BroadCast jobs, prefix and `+Convo Status` lists belong only to it. Saved messages (`+CPSave`) are shared by all accounts.
+* An existing single-account setup is moved over automatically: that login becomes the first account, together with its prefix and running jobs.
+* `/health/bot` is OK only while every connected account is online.
+* Kept light for Render's free plan: accounts log in one after another at start-up, and all share one job engine.

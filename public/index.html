@@ -8,11 +8,8 @@
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-  <canvas id="bg" aria-hidden="true"></canvas>
-
   <main class="wrap">
-    <h1 id="title" aria-label="LowfixBaloch Nexus">LowfixBaloch Nexus</h1>
-    <p class="tag">Messenger automation · Convo · Scheduler · ChatGPT</p>
+    <h1>LowfixBaloch Nexus</h1>
 
     <!-- shown first: nothing else is visible until the admin password is accepted -->
     <section class="card" id="loginCard">
@@ -22,36 +19,43 @@
           <span class="label">Admin password</span>
           <input id="password" type="password" autocomplete="current-password" placeholder="ADMIN_PASSWORD" required>
         </label>
-        <div class="row"><button id="unlock" class="btn" type="submit">Unlock</button></div>
+        <button id="unlock" class="btn" type="submit">Unlock</button>
       </form>
       <p class="msg" id="loginMsg" role="status"></p>
     </section>
 
-    <section class="card" id="panel" hidden>
-      <div class="row between">
-        <h2>Account</h2>
-        <span class="pill" id="pill" data-state="loading">checking…</span>
+    <section id="panel" hidden>
+      <div class="bar">
+        <h2>Accounts <span id="count"></span></h2>
+        <button id="lock" class="link" type="button">Lock</button>
       </div>
-      <p class="who" id="who">Account</p>
+      <p class="warn" id="warn" hidden></p>
 
-      <label class="box">
-        <span class="label">Appstate.json</span>
-        <textarea id="appstate" rows="2" spellcheck="false" autocomplete="off" autocapitalize="off"
-          placeholder='[ { "key": "c_user", "value": "…" }, … ]'></textarea>
-        <span class="hint" id="count"></span>
-      </label>
+      <ul class="list" id="list"></ul>
+      <p class="empty" id="empty" hidden>No account connected yet.</p>
 
-      <div class="row">
-        <button id="connect" class="btn">Save &amp; Connect</button>
-        <button id="disconnect" class="btn ghost" type="button">Delete cookies</button>
-        <button id="lock" class="btn ghost calm" type="button">Lock</button>
+      <div class="plusWrap">
+        <button id="plus" class="plus" type="button" aria-label="Connect another account" title="Connect another account">+</button>
+        <span class="hint">Connect an account</span>
       </div>
-      <p class="msg" id="msg" role="status"></p>
+
+      <div class="card" id="addBox" hidden>
+        <h2>Connect an account</h2>
+        <label class="box">
+          <span class="label">Cookies (appstate.json)</span>
+          <textarea id="appstate" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder='[ { "key": "c_user", "value": "…" }, … ]'></textarea>
+          <span class="hint" id="cookieCount"></span>
+        </label>
+        <div class="row">
+          <button id="connect" class="btn" type="button">Connect</button>
+          <button id="cancel" class="btn ghost" type="button">Cancel</button>
+        </div>
+        <p class="msg" id="msg" role="status"></p>
+      </div>
     </section>
 
     <p class="foot">Send <b>+Help</b> in any Messenger chat for the commands.</p>
   </main>
-
   <script src="/assets/app.js"></script>
 </body>
 </html>
