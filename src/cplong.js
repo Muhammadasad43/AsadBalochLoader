@@ -146,6 +146,7 @@ export class LongCpStore extends CpStore {
   }
 
   async remove(name) {
+    if (String(name ?? '').trim().toLowerCase() === 'math1') return { error: 'Math1 is protected and cannot be deleted. (You can still change it with CPEdit.)' }
     await this.ready()
     const r = await super.remove(name)
     if (r && !r.error) await this.#dropLong(name)

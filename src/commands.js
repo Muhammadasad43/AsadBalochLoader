@@ -31,14 +31,14 @@ export function helpText(p = DEFAULT_PREFIX) {
     `Prefix: ${p}`,
     '',
     `🔁 ${bold('Convo')}`,
-    `${p}Convo [ID] "message" <delay> [time]`,
-    `${p}Convo [ID] Name <delay> [time]`,
+    `${p}Convo [ID] [HaterName: Ali] "message" [delay] [time]`,
+    `${p}Convo [ID] [HaterName: Ali] Name [delay] [time]`,
     `${p}Convo Status`,
     `${p}Stop Convo1 · ${p}Stop Convo all`,
     '',
     `⏰ ${bold('Scheduler')}`,
-    `${p}Scheduler [ID] "message" <time>`,
-    `${p}Scheduler [ID] Name <time>`,
+    `${p}Scheduler [ID] [HaterName: Ali] "message" <time>`,
+    `${p}Scheduler [ID] [HaterName: Ali] Name <time>`,
     `${p}Scheduler Status`,
     `${p}Stop Scheduler1 · ${p}Stop Scheduler all`,
     '',
@@ -66,7 +66,8 @@ export function helpText(p = DEFAULT_PREFIX) {
     `${p}ChangePrefix <symbol>`,
     '',
     `🕒 ${bold('Formats')}`,
-    'Delay: 5s · 2min · 1h',
+    'Delay: 5s · 2min · 1h (no delay = 45s)',
+    'HaterName: that name + a space goes in front of every message line',
     'Time: 3:26PM · 3:26PM 30-Dec (PKT)',
     'Broadcast to: inbox (people) · groups · all (default)',
     'Line breaks in a saved message = separate messages',
@@ -118,6 +119,37 @@ function takeTargetAndMessage(rest, prefix = '+', lookup) {
     target = tm[1]
     r = r.slice(tm[0].length)
   }
+
+  // optional  [HaterName: Some Name]  (brackets optional): that name goes in front of every message line
+  let hater = ''
+  const hb = r.match(/^\[\s*hater\s*(?:name)?\s*:\s*([^\]]*?)\s*\]\s*/i)
+  if (hb) {
+    hater = hb[1].trim()
+    r = r.slice(hb[0].length)
+    if (!hater) return { error: 'Write the hater name after HaterName: (e.g. [HaterName: Ali]).' }
+  } else {
+    const hm = r.match(/^hater\s*(?:name)?\s*:\s*/i)
+    if (hm) {
+      const after = r.slice(hm[0].length)
+      // without brackets the name runs until a quote mark or the name of a saved message
+      let cut = -1
+      let k = 0
+      for (const w of after.matchAll(/\S+/g)) {
+        if (k > 0 && (new RegExp(`^${Q}`).test(w[0]) || (lookup && lookup(w[0]) !== undefined))) { cut = w.index; break }
+        if (k === 0 && new RegExp(`^${Q}`).test(w[0])) break
+        k++
+      }
+      if (cut < 0) return { error: 'After the hater name put the message in "quotes" or a saved name. Tip: [HaterName: Ali] Math1 5s' }
+      hater = after.slice(0, cut).trim()
+      r = after.slice(cut)
+    }
+  }
+  if (hater) {
+    if (hater.length > 60) return { error: 'The hater name is too long (max 60 characters).' }
+    if (hater.startsWith(prefix)) return { error: `The hater name cannot start with "${prefix}" (it would be read as a command).` }
+  }
+  const withHater = (txt) => (hater ? splitLines(txt).map((l) => `${hater} ${l}`).join('\n') : txt)
+
   if (!new RegExp(`^${Q}`).test(r)) {
     if (!lookup) return { error: 'Put the message inside "quotes".' }
     // not in quotes: it must be the name of a saved message
@@ -127,7 +159,7 @@ function takeTargetAndMessage(rest, prefix = '+', lookup) {
     if (saved === undefined) return { error: `No saved message called "${nm[1]}". Put the message in "quotes", or save it with ${prefix}CPSave ${nm[1]} > text` }
     const c = checkText(saved, prefix)
     if (c.error) return { error: `The saved message "${nm[1]}": ${c.error} Fix it with ${prefix}CPEdit ${nm[1]} > new text` }
-    return { target, text: c.text, after: r.slice(nm[0].length).trim() }
+    return { target, text: withHater(c.text), after: r.slice(nm[0].length).trim() }
   }
   const last = Math.max(r.lastIndexOf('"'), r.lastIndexOf('”'), r.lastIndexOf('“'))
   if (last <= 0) return { error: 'Close the message with a quote mark.' }
@@ -135,24 +167,35 @@ function takeTargetAndMessage(rest, prefix = '+', lookup) {
   if (!text) return { error: 'The message is empty.' }
   if (text.length > CP_MAX_CHARS) return { error: `The message is too long (max ${CP_MAX_CHARS} characters).` }
   if (text.trimStart().startsWith(prefix)) return { error: `The message cannot start with "${prefix}" (it would be read as a command).` }
-  return { target, text, after: r.slice(last + 1).trim() }
+  return { target, text: withHater(text), after: r.slice(last + 1).trim() }
 }
 
+const DEFAULT_DELAY_MS = 45_000
 const stripBrackets = (s) => s.trim().replace(/^\[\s*/, '').replace(/\s*\]$/, '').trim()
 
 export function parseConvoArgs(rest, nowMs = Date.now(), prefix = '+', lookup) {
   const t = takeTargetAndMessage(rest, prefix, lookup)
   if (t.error) return t
+  // no delay given = DEFAULT_DELAY_MS (45s); what follows the message is then read as the start time (if any)
   const dm = t.after.match(/^(\d+(?:\.\d+)?)\s*([a-z]+)\s*(.*)$/i)
-  if (!dm) return { error: 'After the message give the delay, e.g. 5s, 2min, 1000ms.' }
-  const delayMs = parseDelay(dm[1] + dm[2])
-  if (delayMs === null) return { error: `I do not know the delay unit "${dm[2]}". Use ms, s, min or h.` }
+  const given = dm ? parseDelay(dm[1] + dm[2]) : null
+  let delayMs = DEFAULT_DELAY_MS
+  let timeRaw = ''
+  if (given !== null) {
+    delayMs = given
+    timeRaw = dm[3] || ''
+  } else {
+    timeRaw = t.after
+    if (stripBrackets(timeRaw) && parseWhen(stripBrackets(timeRaw), nowMs).error) {
+      return { error: dm ? `I do not know the delay unit "${dm[2]}". Use ms, s, min or h.` : 'After the message give the delay (e.g. 5s, 2min) or a start time. Without a delay it is 45s.' }
+    }
+  }
   if (delayMs < MIN_DELAY_MS) return { error: `The minimum delay is ${formatDelay(MIN_DELAY_MS)}.` }
   if (delayMs > MAX_DELAY_MS) return { error: 'The maximum delay is 24 hours.' }
 
   let startAt = nowMs
   let shifted = false
-  const timeStr = stripBrackets(dm[3] || '')
+  const timeStr = stripBrackets(timeRaw)
   if (timeStr) {
     const w = parseWhen(timeStr, nowMs)
     if (w.error) return { error: w.error }
