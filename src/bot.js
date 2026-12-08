@@ -77,19 +77,21 @@ export class Bot {
     } catch {}
   }
 
-  // The name of one chat (group name, or the person's name for a 1-to-1 chat). '' when it cannot be found.
-  async threadName(threadID) {
+  // What one chat is: { name, isGroup }. name is '' when it cannot be found; isGroup is null when unknown.
+  async threadInfo(threadID, timeoutMs = 12_000) {
     const id = String(threadID)
     const hit = this.nameCache.get(id)
-    if (hit && this.now() - hit.at < 60 * 60 * 1000) return hit.name
+    if (hit && this.now() - hit.at < 60 * 60 * 1000) return { name: hit.name, isGroup: hit.isGroup }
     const api = this.api
-    if (!api || this.state !== 'online') return ''
-    const ask = (fn) => Promise.race([new Promise((res, rej) => fn((err, v) => (err ? rej(err) : res(v)))), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 12_000).unref?.())])
+    if (!api || this.state !== 'online') return { name: '', isGroup: null }
+    const ask = (fn) => Promise.race([new Promise((res, rej) => fn((err, v) => (err ? rej(err) : res(v)))), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), timeoutMs).unref?.())])
     let name = ''
+    let isGroup = null
     try {
       if (typeof api.getThreadInfo === 'function') {
         const info = await ask((cb) => api.getThreadInfo(id, cb))
         name = String(info?.name || info?.threadName || '').trim()
+        if (typeof info?.isGroup === 'boolean') isGroup = info.isGroup
         const users = Array.isArray(info?.userInfo) ? info.userInfo : []
         const others = users.filter((u) => String(u.id) !== this.ownID)
         if (!name && info?.isGroup !== true && others.length) name = others[0].name || ''
@@ -100,10 +102,16 @@ export class Bot {
       try {
         const u = await ask((cb) => api.getUserInfo(id, cb))
         name = String(u?.[id]?.name || '').trim()
+        if (name && isGroup === null) isGroup = false // only a person can be looked up as a user
       } catch {}
     }
-    if (name) this.nameCache.set(id, { name, at: this.now() })
-    return name
+    if (name || isGroup !== null) this.nameCache.set(id, { name, isGroup, at: this.now() })
+    return { name, isGroup }
+  }
+
+  // The name of one chat (group name, or the person's name for a 1-to-1 chat). '' when it cannot be found.
+  async threadName(threadID) {
+    return (await this.threadInfo(threadID)).name
   }
 
   // Display name of the logged-in account (best effort, for the dashboard).
@@ -356,7 +364,7 @@ export class Bot {
     const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
     try {
-      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), cps: this.cps, prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
+      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), threadInfo: (id) => this.threadInfo(id, 6000), cps: this.cps, prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
     } catch (e) {
       console.log(`[bot] command error: ${e?.message || e}`)
       await reply('⚠️ Something went wrong with that command.').catch(() => {})

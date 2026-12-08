@@ -218,7 +218,19 @@ async function namesFor(jobs, getName) {
   return out
 }
 
-export async function handleCommand(text, { threadID, engine, reply, listThreads, threadName, cps, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
+// "Chat: Name / ChatID: …" for a 1-to-1 chat, "Group: Name / GroupID: …" for a group.
+async function targetLines(thread, threadInfo) {
+  if (!threadInfo) return `GroupID: ${thread}`
+  let info = null
+  try {
+    info = await threadInfo(thread)
+  } catch {}
+  const label = info?.isGroup === true ? 'Group' : 'Chat'
+  const name = cleanName(info?.name)
+  return `${name ? `${label}: ${name}\n` : ''}${label}ID: ${thread}`
+}
+
+export async function handleCommand(text, { threadID, engine, reply, listThreads, threadName, threadInfo, cps, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
   const P = prefix
   const raw = text.trim()
   if (!raw.startsWith(P)) return false
@@ -281,7 +293,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
-      `✅ ${bold(`Convo ${j.id} started`)}\nGroupID: ${j.thread}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\nDelay: ${formatDelay(j.delayMs)}\n` +
+      `✅ ${bold(`Convo ${j.id} started`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\nDelay: ${formatDelay(j.delayMs)}\n` +
         `Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n\nStop it with ${P}Stop Convo${j.id}`
     )
   } else if (/^\+\s*scheduler\b/i.test(T)) {
@@ -302,7 +314,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
-      `✅ ${bold(`Scheduler ${j.id} set`)}\nGroupID: ${j.thread}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
+      `✅ ${bold(`Scheduler ${j.id} set`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
         `Time: ${formatWhen(j.at, nowMs)}${shiftNote(p.shifted)}\n\nCancel it with ${P}Stop Scheduler${j.id}`
     )
   } else if (/^\+\s*chatgpt\b/i.test(T)) {
