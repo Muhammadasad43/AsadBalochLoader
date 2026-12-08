@@ -70,6 +70,7 @@ export function helpText(p = DEFAULT_PREFIX) {
     'Time: 3:26PM · 3:26PM 30-Dec (PKT)',
     'Broadcast to: inbox (people) · groups · all (default)',
     'Line breaks in a saved message = separate messages',
+    'ChatGPT: reply to any message with the command and it reads that message too',
     '[ ] = optional · Name = a saved message',
   ].join('\n')
 }
@@ -275,7 +276,7 @@ async function targetLines(thread, threadInfo) {
   return `${name ? `${label}: ${name}\n` : ''}${label}ID: ${thread}`
 }
 
-export async function handleCommand(text, { threadID, engine, reply, listThreads, threadName, threadInfo, cps, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
+export async function handleCommand(text, { quoted = '', quotedFromMe = false, threadID, engine, reply, listThreads, threadName, threadInfo, cps, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
   const P = prefix
   const raw = text.trim()
   if (!raw.startsWith(P)) return false
@@ -400,13 +401,16 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
         `${splitLines(j.text).length > 1 ? `Sends: all ${splitLines(j.text).length} lines, first to last, once\n` : ''}Time: ${formatWhen(j.at, nowMs)}${shiftNote(p.shifted)}\n\nCancel it with ${P}Stop Scheduler${j.id}`
     )
   } else if (/^\+\s*chatgpt\b/i.test(T)) {
-    const q = T.replace(/^\+\s*chatgpt/i, '').trim()
-    if (!q) return await reply(`Ask something, e.g. ${P}ChatGPT what is the capital of Japan?`), true
+    let q = T.replace(/^\+\s*chatgpt/i, '').trim()
     if (/^(reset|clear|new)$/i.test(q)) {
       resetChat(threadID)
       return await reply(`🧹 ${bold('ChatGPT')} memory for this chat is cleared.`), true
     }
-    const r = await askChatGPT(threadID, q)
+    // replying to a message with the command: ChatGPT gets that message too
+    if (!q && quoted) q = 'Translate this message to English and explain what it means.'
+    if (!q) return await reply(`Ask something, e.g. ${P}ChatGPT what is the capital of Japan?\nOr reply to a message with ${P}ChatGPT what does he say`), true
+    const prompt = quoted ? `I am replying to this chat message${quotedFromMe ? ' (written by me)' : ''}:\n\"\"\"\n${quoted}\n\"\"\"\n\nMy request: ${q}` : q
+    const r = await askChatGPT(threadID, prompt)
     await reply(r.error ? `⚠️ ${r.error}` : fixMarkdown(r.answer))
   } else {
     return false // unknown "+something": ignore, it may just be normal chat

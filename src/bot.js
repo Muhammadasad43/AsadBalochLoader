@@ -388,8 +388,12 @@ export class Bot {
 
     const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
+    // when the command is a reply to a message, that message's text goes along (used by +ChatGPT)
+    const mr = event.messageReply
+    const quoted = typeof mr?.body === 'string' ? mr.body.trim().slice(0, 3000) : ''
+    const quotedFromMe = Boolean(mr) && String(mr.senderID) === this.ownID
     try {
-      await handleCommand(body, { threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), threadInfo: (id) => this.threadInfo(id, 6000), cps: this.cps, prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
+      await handleCommand(body, { quoted, quotedFromMe, threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), threadInfo: (id) => this.threadInfo(id, 6000), cps: this.cps, prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
     } catch (e) {
       console.log(`[bot] command error: ${e?.message || e}`)
       await reply('⚠️ Something went wrong with that command.').catch(() => {})
