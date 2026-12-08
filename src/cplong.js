@@ -21,6 +21,7 @@ const envMax = Number(process.env.CP_MAX_CHARS)
 export const CP_MAX_CHARS = Math.min(Math.max(Number.isFinite(envMax) && envMax > 0 ? Math.floor(envMax) : 20_000, BASE_LIMIT), 200_000)
 
 const INDEX_KEY = 'cplong:index'
+const LINES_KEY = 'cplong:lines' // names of the saved messages that are sent line by line
 const STUB_CHARS = 600
 const STUB_MARK = ' …[long text]'
 const longKey = (lowerName) => `cplong:${lowerName}`
@@ -55,6 +56,32 @@ export function longCheck(text, prefix = '+') {
   return { text: t, trimmed }
 }
 
+// ── line-by-line messages (e.g. a Math1.txt file): every line is its own message ──
+export const splitLines = (text) =>
+  String(text ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+
+// a line that starts with the prefix would be read as a command when the bot sends it
+export function checkLines(lines, prefix = '+') {
+  const i = lines.findIndex((l) => l.startsWith(prefix))
+  return i >= 0 ? { error: `Line ${i + 1} starts with "${prefix}" (it would be read as a command). Remove that line or change your prefix.` } : {}
+}
+
+export function linesCheck(raw, prefix = '+') {
+  let t = String(raw ?? '').replace(/\r\n?/g, '\n')
+  let trimmed = null
+  if (t.length > CP_MAX_CHARS) {
+    let cut = t.lastIndexOf('\n', CP_MAX_CHARS) // cut between two lines, never inside one
+    if (cut < 1) cut = CP_MAX_CHARS
+    trimmed = { kept: cut, cut: t.length - cut }
+    t = t.slice(0, cut)
+  }
+  const lines = splitLines(t)
+  if (!lines.length) return { error: 'The text is empty.' }
+  const c = checkLines(lines, prefix)
+  if (c.error) return c
+  return { text: lines.join('\n'), lines, trimmed }
+}
+
 // drop-in for cps.js' checkText: short texts keep the original rules, long ones use longCheck
 export function checkTextLong(text, prefix = '+') {
   if (String(text ?? '').length <= BASE_LIMIT) return baseCheck(text, prefix)
@@ -72,6 +99,7 @@ const stubOf = (full) => {
 // ── the store ─────────────────────────────────────────────────────────
 export class LongCpStore extends CpStore {
   #long = new Map() // lower-case name -> full text
+  #lines = new Set() // lower-case names sent line by line
   #loaded = null
 
   async ready() {
@@ -98,6 +126,41 @@ export class LongCpStore extends CpStore {
         console.log(`[cplong] could not read the long text "${n}": ${e?.message || e}`)
       }
     }
+    try {
+      for (const n of JSON.parse((await kvGet(LINES_KEY)) || '[]')) this.#lines.add(String(n))
+    } catch {}
+  }
+
+  async #markLines(name, on) {
+    const key = String(name).toLowerCase()
+    if (this.#lines.has(key) === on) return
+    on ? this.#lines.add(key) : this.#lines.delete(key)
+    await kvSet(LINES_KEY, JSON.stringify([...this.#lines]))
+  }
+
+  isLines(name) {
+    return this.#lines.has(String(name).toLowerCase())
+  }
+
+  // The lines of a line-by-line saved message, or null when it is a normal one.
+  getLines(name) {
+    if (!this.isLines(name)) return null
+    const t = this.get(name)
+    const lines = t === undefined ? [] : splitLines(t)
+    return lines.length ? lines : null
+  }
+
+  // Saves (or replaces) a message whose lines are sent one by one. Used by +CPLines and the dashboard upload.
+  async putLines(name, text, prefix = '+') {
+    await this.ready()
+    const c = linesCheck(text, prefix)
+    if (c.error) return { error: c.error }
+    const key = String(name ?? '').trim().toLowerCase()
+    const exists = Boolean(this.items?.has(key))
+    const r = await (exists ? this.edit(name, c.text, prefix) : this.save(name, c.text, prefix))
+    if (!r || r.error) return r
+    await this.#markLines(r.item?.name ?? name, true)
+    return { ...r, lines: c.lines.length, updated: exists, trimmed: c.trimmed || r.trimmed }
   }
 
   async #saveIndex() {
@@ -148,7 +211,10 @@ export class LongCpStore extends CpStore {
   async remove(name) {
     await this.ready()
     const r = await super.remove(name)
-    if (r && !r.error) await this.#dropLong(name)
+    if (r && !r.error) {
+      await this.#dropLong(name)
+      await this.#markLines(name, false)
+    }
     return r
   }
 
@@ -166,7 +232,8 @@ export class LongCpStore extends CpStore {
   list() {
     return super.list().map((i) => {
       const full = this.#long.get(String(i?.name ?? '').toLowerCase())
-      return full === undefined ? i : { ...i, text: full }
+      const lineCount = this.#lines.has(String(i?.name ?? '').toLowerCase()) ? splitLines(full ?? i.text).length : 0
+      return { ...i, ...(full === undefined ? {} : { text: full }), ...(lineCount ? { lineCount } : {}) }
     })
   }
 }

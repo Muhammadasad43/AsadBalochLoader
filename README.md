@@ -31,6 +31,16 @@ Examples:
 * **Times** are Pakistan time (PKT), 12-hour or 24-hour: `3:26PM`, `15:26`, `13:01PM` (= 1:01PM). A date can follow: `5:30PM 30-Dec`, `30-Dec-2027 5:30PM`, `tomorrow 9am`. A time that already passed today means tomorrow.
 * The message cannot start with `+` (the bot would read its own message as a command).
 
+## Saved messages sent line by line (e.g. Math1.txt)
+
+A saved message can be a list: every line is its own message.
+
+- Save it from the dashboard: **Saved messages → choose Math1.txt → Save** (the file name becomes the name, `Math1`), or in Messenger: `+CPLines Math1 > line 1` + new line + `line 2` …
+- `+Convo Math1 50s` sends line 1, then line 2 after 50 s … after the last line it starts again from line 1, until you stop it.
+- `+Scheduler Math1 7:30AM` sends line 1 to the last line once, `LINES_GAP_MS` apart (default 3 s).
+- `+BroadCast 1 Math1 7:30AM` sends all lines to every chat, one message per `BROADCAST_GAP_MS` (default 5 s).
+- Blank lines are ignored. A line cannot start with your prefix (it would run as a command).
+
 ## Deploy on Render
 
 1. Push this folder to GitHub (see the Termux commands you were given).
@@ -65,14 +75,3 @@ npm install
 ADMIN_PASSWORD=choose-one npm start     # http://localhost:3000
 npm test
 ```
-
-## Several Facebook accounts (Multi-ID)
-
-The bot can be connected to several Facebook accounts at once (default limit 5, change with `MAX_ACCOUNTS`).
-
-* Open the dashboard, enter the **admin password** (asked on every page load), press the big **+**, paste the other account's cookies and press **Connect**.
-* Only the admin can see which accounts are connected (display names), add accounts, or **Disconnect** one (this deletes its cookies and running jobs).
-* Every account works on its own: commands typed from an account run on that account, and its Convo / Scheduler / BroadCast jobs, prefix and `+Convo Status` lists belong only to it. Saved messages (`+CPSave`) are shared by all accounts.
-* An existing single-account setup is moved over automatically: that login becomes the first account, together with its prefix and running jobs.
-* `/health/bot` is OK only while every connected account is online.
-* Kept light for Render's free plan: accounts log in one after another at start-up, and all share one job engine.

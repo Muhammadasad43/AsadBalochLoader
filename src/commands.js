@@ -8,6 +8,7 @@
 //   +BroadCast [inbox|groups|all] convo "message" <delay> [time]   send to many chats again and again
 //   +BroadCast Status / +Stop Broadcast1 / +Stop Broadcast all
 //   +CPSave Name > text / +CPEdit Name > text / +CPUnsave Name / +CPList    saved messages: use Name instead of "message"
+//   +CPLines Name > text    a saved message whose every line is sent as its own message (Convo loops, Scheduler/BroadCast send once)
 //   +ChatGPT <question> / +ChatGPT reset
 //   +TakeGroupID                              list your groups (name, members, ID)
 //   +TakeInboxID                              list your people/inbox chats (name, thread ID)
@@ -15,14 +16,14 @@
 //   +Help
 
 import { parseDelay, parseWhen, formatDelay, formatWhen } from './time.js'
-import { MIN_DELAY_MS, MAX_DELAY_MS, SCOPE_LABEL } from './jobs.js'
+import { MIN_DELAY_MS, MAX_DELAY_MS, SCOPE_LABEL, LINES_GAP_MS } from './jobs.js'
 import { askChatGPT, resetChat } from './chatgpt.js'
 import { bold } from './format.js'
-import { checkTextLong as checkText, CP_MAX_CHARS } from './cplong.js'
+import { checkTextLong as checkText, CP_MAX_CHARS, checkLines } from './cplong.js'
 
 export const WELCOME = 'Welcome to LowfixBaloch Nexus Bot'
 
-export const DEFAULT_PREFIX = '💀'
+export const DEFAULT_PREFIX = '+'
 
 export function helpText(p = DEFAULT_PREFIX) {
   return [
@@ -49,6 +50,7 @@ export function helpText(p = DEFAULT_PREFIX) {
     '',
     `📋 ${bold('Saved messages')}`,
     `${p}CPSave Name > text`,
+    `${p}CPLines Name > lines (each line = 1 message)`,
     `${p}CPEdit Name > text`,
     `${p}CPUnsave Name`,
     `${p}CPList`,
@@ -106,6 +108,16 @@ export function formatInbox(threads, p = '+') {
 
 const Q = '["“”„]'
 
+// Finds saved messages by name; lookup.lines(name) gives the lines of a line-by-line one (or null).
+const makeLookup = (cps) => {
+  const f = (n) => cps.get(n)
+  f.lines = (n) => cps.getLines?.(n) ?? null
+  return f
+}
+
+// the "Message:" line of a confirmation
+const msgText = (j) => (j.lines ? `${j.label} (${j.lines.length} lines)` : j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text)
+
 // Optional thread ID, then the "quoted message". Returns { target, text, after } or { error }.
 function takeTargetAndMessage(rest, prefix = '+', lookup) {
   let r = rest.trim()
@@ -122,6 +134,12 @@ function takeTargetAndMessage(rest, prefix = '+', lookup) {
     if (!nm) return { error: `Put the message inside "quotes", or use a saved name (${prefix}CPList).` }
     const saved = lookup(nm[1])
     if (saved === undefined) return { error: `No saved message called "${nm[1]}". Put the message in "quotes", or save it with ${prefix}CPSave ${nm[1]} > text` }
+    const lines = lookup.lines?.(nm[1])
+    if (lines) {
+      const lc = checkLines(lines, prefix)
+      if (lc.error) return { error: `The saved message "${nm[1]}": ${lc.error}` }
+      return { target, text: nm[1], lines, label: nm[1], after: r.slice(nm[0].length).trim() }
+    }
     const c = checkText(saved, prefix)
     if (c.error) return { error: `The saved message "${nm[1]}": ${c.error} Fix it with ${prefix}CPEdit ${nm[1]} > new text` }
     return { target, text: c.text, after: r.slice(nm[0].length).trim() }
@@ -157,7 +175,7 @@ export function parseConvoArgs(rest, nowMs = Date.now(), prefix = '+', lookup) {
     startAt = w.ms
     shifted = w.shifted
   }
-  return { target: t.target, text: t.text, delayMs, startAt, shifted, immediate: !timeStr }
+  return { target: t.target, text: t.text, lines: t.lines, label: t.label, delayMs, startAt, shifted, immediate: !timeStr }
 }
 
 export function parseSchedulerArgs(rest, nowMs = Date.now(), prefix = '+', lookup) {
@@ -168,7 +186,7 @@ export function parseSchedulerArgs(rest, nowMs = Date.now(), prefix = '+', looku
   const w = parseWhen(timeStr, nowMs)
   if (w.error) return { error: w.error }
   if (w.ms <= nowMs) return { error: 'That time has already passed.' }
-  return { target: t.target, text: t.text, at: w.ms, shifted: w.shifted }
+  return { target: t.target, text: t.text, lines: t.lines, label: t.label, at: w.ms, shifted: w.shifted }
 }
 
 // +BroadCast [inbox|groups|all] 1 "message" [time]   or   +BroadCast [inbox|groups|all] convo "message" <delay> [time]
@@ -191,17 +209,17 @@ export function parseBroadcastArgs(rest, nowMs = Date.now(), prefix = '+', looku
     const p = parseConvoArgs(r, nowMs, prefix, lookup)
     if (p.error) return p
     if (p.target) return noId
-    return { scope, mode, text: p.text, delayMs: p.delayMs, startAt: p.startAt, shifted: p.shifted, immediate: p.immediate }
+    return { scope, mode, text: p.text, lines: p.lines, label: p.label, delayMs: p.delayMs, startAt: p.startAt, shifted: p.shifted, immediate: p.immediate }
   }
   const t = takeTargetAndMessage(r, prefix, lookup)
   if (t.error) return t
   if (t.target) return noId
   const timeStr = stripBrackets(t.after)
-  if (!timeStr) return { scope, mode, text: t.text, delayMs: 0, startAt: nowMs, shifted: false, immediate: true }
+  if (!timeStr) return { scope, mode, text: t.text, lines: t.lines, label: t.label, delayMs: 0, startAt: nowMs, shifted: false, immediate: true }
   const w = parseWhen(timeStr, nowMs)
   if (w.error) return { error: w.error }
   if (w.ms <= nowMs) return { error: 'That start time has already passed.' }
-  return { scope, mode, text: t.text, delayMs: 0, startAt: w.ms, shifted: w.shifted, immediate: false }
+  return { scope, mode, text: t.text, lines: t.lines, label: t.label, delayMs: 0, startAt: w.ms, shifted: w.shifted, immediate: false }
 }
 
 const shiftNote = (shifted) => (shifted ? ' (tomorrow, because that time has passed today)' : '')
@@ -224,7 +242,7 @@ async function runCp(T, { cps, reply, P }) {
       await cps.ready()
       const items = cps.list()
       if (!items.length) return void (await reply(`📋 No saved messages yet.\n\nSave one: ${P}CPSave Math1 > your text`))
-      const lines = items.map((c, i) => `${i + 1}. ${c.name} — ${oneLine(c.text, 50)}`)
+      const lines = items.map((c, i) => `${i + 1}. ${c.name} — ${c.lineCount ? `${c.lineCount} lines · ${oneLine(c.text, 30)}` : oneLine(c.text, 50)}`)
       return void (await reply(`📋 ${bold('Saved messages')} (${items.length})\n\n${lines.join('\n')}`))
     }
     if ((m = T.match(new RegExp(`^\\+\\s*cp\\s*(?:unsave|delete)\\s+${CPNAME}\\s*$`, 'iu')))) {
@@ -235,6 +253,10 @@ async function runCp(T, { cps, reply, P }) {
       const r = await cps.save(m[1], m[2], P)
       return void (await reply(r.error ? `⚠️ ${r.error}` : `✅ ${bold('Saved')} ${r.item.name} (${r.item.text.length} characters)${trimNote(r)}\n\nUse it: ${P}Convo ${r.item.name} 5s`))
     }
+    if ((m = T.match(new RegExp(`^\\+\\s*cp\\s*lines\\s+${CPNAME}\\s*>\\s*([\\s\\S]*)$`, 'iu')))) {
+      const r = await cps.putLines(m[1], m[2], P)
+      return void (await reply(r.error ? `⚠️ ${r.error}` : `✅ ${bold(r.updated ? 'Updated' : 'Saved')} ${r.item.name} (${r.lines} lines, each sent as its own message)${trimNote(r)}\n\nUse it: ${P}Convo ${r.item.name} 50s`))
+    }
     if ((m = T.match(new RegExp(`^\\+\\s*cp\\s*edit\\s+${CPNAME}\\s*>\\s*([\\s\\S]*)$`, 'iu')))) {
       const r = await cps.edit(m[1], m[2], P)
       return void (await reply(r.error ? `⚠️ ${r.error}` : `✏️ ${bold('Updated')} ${r.item.name} (${r.item.text.length} characters)${trimNote(r)}`))
@@ -242,7 +264,7 @@ async function runCp(T, { cps, reply, P }) {
   } catch (e) {
     return void (await reply(`⚠️ Could not use your saved messages: ${String(e?.message || e).slice(0, 120)}`))
   }
-  await reply(`⚠️ Use:\n${P}CPSave Math1 > your text\n${P}CPEdit Math1 > new text\n${P}CPUnsave Math1\n${P}CPList`)
+  await reply(`⚠️ Use:\n${P}CPSave Math1 > your text\n${P}CPLines Math1 > line 1 (new line) line 2 …\n${P}CPEdit Math1 > new text\n${P}CPUnsave Math1\n${P}CPList`)
 }
 
 // Looks up the chat name of every chat a job runs in: { threadID: name }
@@ -303,7 +325,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
       return await reply(`⚠️ Could not load your chats: ${String(e?.message || e).slice(0, 150)}`), true
     }
     await reply(wantGroups ? formatGroups(threads, P) : formatInbox(threads, P))
-  } else if (/^\+\s*cp\s*(?:save|edit|unsave|delete|list)\b/i.test(T)) {
+  } else if (/^\+\s*cp\s*(?:save|edit|lines|unsave|delete|list)\b/i.test(T)) {
     if (!cps) return await reply('⚠️ Saved messages are not available right now.'), true
     await runCp(T, { cps, reply, P })
   } else if (/^\+\s*convo\s*status\s*$/i.test(T)) {
@@ -331,7 +353,7 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (cps) {
       try {
         await cps.ready()
-        lookup = (n) => cps.get(n)
+        lookup = makeLookup(cps)
       } catch (e) {
         return await reply(`⚠️ Could not load your saved messages: ${String(e?.message || e).slice(0, 120)}`), true
       }
@@ -345,15 +367,15 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
       return await reply(`⚠️ Could not load your chats: ${String(e?.message || e).slice(0, 150)}`), true
     }
     if (!count) return await reply('⚠️ There are no chats to send to for that choice.'), true
-    const r = await engine.addBroadcast({ scope: p.scope, text: p.text, mode: p.mode, delayMs: p.delayMs, startAt: p.startAt, origin: threadID })
+    const r = await engine.addBroadcast({ scope: p.scope, text: p.text, lines: p.lines, label: p.label, mode: p.mode, delayMs: p.delayMs, startAt: p.startAt, origin: threadID })
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     const gap = engine.gapMs || 5000
     await reply(
-      `✅ ${bold(`Broadcast ${j.id} ${p.immediate ? 'started' : 'set'}`)}\nTo: ${SCOPE_LABEL[j.scope]} (${count})\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
+      `✅ ${bold(`Broadcast ${j.id} ${p.immediate ? 'started' : 'set'}`)}\nTo: ${SCOPE_LABEL[j.scope]} (${count})\nMessage: ${msgText(j)}\n` +
         `${j.mode === 'convo' ? `Mode: repeating\nDelay: ${formatDelay(j.delayMs)}` : 'Mode: one time'}\n` +
         `Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n` +
-        `Pace: 1 message per ${formatDelay(gap)} (about ${formatDelay(count * gap)} per round)\n\nStop it with ${P}Stop Broadcast${j.id}`
+        `Pace: 1 message per ${formatDelay(gap)} (about ${formatDelay(count * (j.lines?.length || 1) * gap)} per round${j.lines ? `, every chat gets all ${j.lines.length} lines` : ''})\n\nStop it with ${P}Stop Broadcast${j.id}`
     )
   } else if (/^\+\s*convo\b/i.test(T)) {
     const rest = T.replace(/^\+\s*convo/i, '').trim()
@@ -362,18 +384,18 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (cps) {
       try {
         await cps.ready()
-        lookup = (n) => cps.get(n)
+        lookup = makeLookup(cps)
       } catch (e) {
         return await reply(`⚠️ Could not load your saved messages: ${String(e?.message || e).slice(0, 120)}`), true
       }
     }
     const p = parseConvoArgs(rest, nowMs, P, lookup)
     if (p.error) return await reply(`⚠️ ${p.error}\n\nExample: ${P}Convo "Hello" 5s 3:26PM`), true
-    const r = await engine.addConvo({ thread: p.target || threadID, text: p.text, delayMs: p.delayMs, startAt: p.startAt, origin: threadID })
+    const r = await engine.addConvo({ thread: p.target || threadID, text: p.text, lines: p.lines, label: p.label, delayMs: p.delayMs, startAt: p.startAt, origin: threadID })
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
-      `✅ ${bold(`Convo ${j.id} started`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\nDelay: ${formatDelay(j.delayMs)}\n` +
+      `✅ ${bold(`Convo ${j.id} started`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${msgText(j)}\nDelay: ${formatDelay(j.delayMs)}${j.lines ? ' per line, then it starts again from line 1' : ''}\n` +
         `Starts: ${p.immediate ? 'now' : formatWhen(j.startAt, nowMs) + shiftNote(p.shifted)}\n\nStop it with ${P}Stop Convo${j.id}`
     )
   } else if (/^\+\s*scheduler\b/i.test(T)) {
@@ -383,19 +405,19 @@ export async function handleCommand(text, { threadID, engine, reply, listThreads
     if (cps) {
       try {
         await cps.ready()
-        lookup = (n) => cps.get(n)
+        lookup = makeLookup(cps)
       } catch (e) {
         return await reply(`⚠️ Could not load your saved messages: ${String(e?.message || e).slice(0, 120)}`), true
       }
     }
     const p = parseSchedulerArgs(rest, nowMs, P, lookup)
     if (p.error) return await reply(`⚠️ ${p.error}\n\nExample: ${P}Scheduler "Good morning" 7:30AM 30-Dec`), true
-    const r = await engine.addSchedule({ thread: p.target || threadID, text: p.text, at: p.at, origin: threadID })
+    const r = await engine.addSchedule({ thread: p.target || threadID, text: p.text, lines: p.lines, label: p.label, at: p.at, origin: threadID })
     if (r.error) return await reply(`⚠️ ${r.error}`), true
     const j = r.job
     await reply(
-      `✅ ${bold(`Scheduler ${j.id} set`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${j.text.length > 80 ? j.text.slice(0, 80) + '…' : j.text}\n` +
-        `Time: ${formatWhen(j.at, nowMs)}${shiftNote(p.shifted)}\n\nCancel it with ${P}Stop Scheduler${j.id}`
+      `✅ ${bold(`Scheduler ${j.id} set`)}\n${await targetLines(j.thread, threadInfo)}\nMessage: ${msgText(j)}\n` +
+        `Time: ${formatWhen(j.at, nowMs)}${shiftNote(p.shifted)}${j.lines ? `\nSends all ${j.lines.length} lines in order, once (${formatDelay(LINES_GAP_MS)} apart)` : ''}\n\nCancel it with ${P}Stop Scheduler${j.id}`
     )
   } else if (/^\+\s*chatgpt\b/i.test(T)) {
     const q = T.replace(/^\+\s*chatgpt/i, '').trim()
