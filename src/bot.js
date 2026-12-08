@@ -386,6 +386,18 @@ export class Bot {
       if (this.seen.size > 500) this.seen.delete(this.seen.values().next().value)
     }
 
+    // Facebook can deliver the same message twice (for example as "message" and as "message_reply", with
+    // different IDs). The same text in the same chat within a few seconds is treated as ONE command.
+    const now = Date.now()
+    this.recent ??= new Map()
+    const dupKey = `${event.threadID}|${body}`
+    if (now - (this.recent.get(dupKey) || 0) < 8000) {
+      console.log(`[bot] ignored a duplicate of the same command (${event.type})`)
+      return
+    }
+    this.recent.set(dupKey, now)
+    if (this.recent.size > 100) for (const [k, t] of this.recent) if (now - t > 8000) this.recent.delete(k)
+
     const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
     // when the command is a reply to a message, that message's text goes along (used by +ChatGPT)
