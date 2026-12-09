@@ -69,10 +69,6 @@ export function helpText(p = DEFAULT_PREFIX) {
     'Delay: 5s · 2min · 1h (no delay = 45s)',
     'HaterName: that name + a space goes in front of every message line',
     'Time: 3:26PM · 3:26PM 30-Dec (PKT)',
-    'Broadcast to: inbox (people) · groups · all (default)',
-    'Line breaks in a saved message = separate messages',
-    'ChatGPT: reply to any message with the command and it reads that message too',
-    '[ ] = optional · Name = a saved message',
   ].join('\n')
 }
 
