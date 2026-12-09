@@ -4,7 +4,9 @@
 // broadcasts) - an account never sees or controls another account's jobs. Kept light for a free Render service:
 //   • one shared saved-message store (+CPSave) and one shared job engine,
 //   • accounts log in one after another (not all at once) when the bot starts,
-//   • at most MAX_ACCOUNTS accounts (default 5).
+//   • at most MAX_ACCOUNTS accounts (default 100). Nothing is prepared in advance: a Bot (and everything it needs)
+//     is only created when an account is connected.
+//   • every account belongs to the browser session that connected it (see sessions.js).
 //
 // Stored: "accounts" = [{ id, name }], and per account "appstate:<id>" (encrypted cookies) and "prefix:<id>".
 
@@ -12,6 +14,7 @@ import { kvGet, kvSet, kvDelete, decrypt } from './storage.js'
 import { Bot } from './bot.js'
 import { LongCpStore } from './cplong.js'
 import { accountIdOf } from './appstate.js'
+import { ownerKey } from './sessions.js'
 
 const INDEX_KEY = 'accounts'
 
@@ -20,7 +23,7 @@ export class AccountManager {
     this.loginFn = loginFn || null
     this.now = now
     this.staggerMs = staggerMs
-    this.max = max ?? Math.max(1, Number(process.env.MAX_ACCOUNTS) || 5)
+    this.max = max ?? Math.max(1, Number(process.env.MAX_ACCOUNTS) || 100)
     this.engine = null // the JobEngine (set by index.js before start())
     this.cps = new LongCpStore() // one saved-message library for every account
     this.bots = new Map() // facebook user id -> Bot
@@ -35,7 +38,7 @@ export class AccountManager {
 
   async #saveIndex() {
     try {
-      await kvSet(INDEX_KEY, JSON.stringify([...this.bots.values()].map((b) => ({ id: b.id, name: b.name }))))
+      await kvSet(INDEX_KEY, JSON.stringify([...this.bots.values()].map((b) => ({ id: b.id, name: b.name, owner: b.owner || '' }))))
     } catch (e) {
       console.log(`[accounts] could not save the account list: ${e?.message || e}`)
     }
@@ -81,6 +84,7 @@ export class AccountManager {
     let i = 0
     for (const a of index) {
       const bot = this.#makeBot(String(a.id), a.name || '')
+      bot.owner = a.owner || ''
       this.bots.set(bot.id, bot)
       if (this.watchdog) bot.startWatchdog()
       const kick = () => bot.start().catch((e) => console.log(`[accounts] start error: ${e?.message || e}`))
@@ -94,8 +98,10 @@ export class AccountManager {
     }
   }
 
-  list() {
-    return [...this.bots.values()].map((b) => ({ id: b.id, name: b.name, state: b.state, detail: b.detail }))
+  // list(session): only the accounts that session connected. list() with no argument: every account.
+  list(session) {
+    const own = session === undefined ? null : ownerKey(session)
+    return [...this.bots.values()].filter((b) => own === null || b.owner === own).map((b) => ({ id: b.id, name: b.name, state: b.state, detail: b.detail }))
   }
 
   // For /health/bot: ok only when there is at least one account and every account is online.
@@ -107,16 +113,24 @@ export class AccountManager {
   }
 
   // Adds an account (or refreshes the cookies of one that is already connected).
-  async add(appState) {
+  async add(appState, session) {
     const id = accountIdOf(appState)
     if (!id) return { error: 'The c_user cookie is missing, so this is not a logged-in Facebook session.' }
+    const owner = session === undefined ? null : ownerKey(session)
     let bot = this.bots.get(id)
     const isNew = !bot
+    if (!isNew && owner && bot.owner && bot.owner !== owner) {
+      return { error: 'This Facebook account is already connected from another session. Open the page with the session ID you used before to manage it.' }
+    }
     if (isNew) {
       if (this.bots.size >= this.max) return { error: `You can connect up to ${this.max} accounts. Disconnect one first (or raise MAX_ACCOUNTS).` }
       bot = this.#makeBot(id, '')
+      bot.owner = owner || ''
       this.bots.set(id, bot)
       if (this.watchdog) bot.startWatchdog()
+      await this.#saveIndex()
+    } else if (owner && !bot.owner) {
+      bot.owner = owner // an account from before sessions existed
       await this.#saveIndex()
     }
     await bot.useAppState(appState)
@@ -124,9 +138,10 @@ export class AccountManager {
   }
 
   // Disconnects an account: its cookies, settings and running jobs are deleted.
-  async remove(id) {
+  async remove(id, session) {
     const bot = this.bots.get(String(id))
     if (!bot) return false
+    if (session !== undefined && bot.owner !== ownerKey(session)) return false // not this session's account
     bot.stopWatchdog()
     await bot.clearCookies()
     await kvDelete(bot.prefixKey)
@@ -134,6 +149,18 @@ export class AccountManager {
     await this.#saveIndex()
     await this.engine?.dropAccount(bot.id)
     return true
+  }
+
+  // Accounts connected before sessions existed have no owner: the first session that opens the page takes them.
+  async adoptLegacy(session) {
+    const owner = ownerKey(session)
+    let n = 0
+    for (const b of this.bots.values()) if (!b.owner) { b.owner = owner; n++ }
+    if (n) {
+      console.log(`[accounts] ${n} older account(s) now belong to the first session that opened the page`)
+      await this.#saveIndex()
+    }
+    return n
   }
 
   #pick(account) {

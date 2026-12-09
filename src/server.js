@@ -7,6 +7,7 @@ import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { normalizeAppState } from './appstate.js'
 import { storageInfo } from './storage.js'
+import { newSession, parseSession } from './sessions.js'
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public')
 const FILES = {
@@ -85,6 +86,7 @@ function singleAccount(bot) {
     },
     add: async (appState) => (await bot.useAppState(appState), { id: bot.status().id || 'main', isNew: true, bot }),
     remove: async () => (await bot.clearCookies(), true),
+    adoptLegacy: async () => 0,
   }
 }
 
@@ -130,26 +132,37 @@ export function createServer(mgrOrBot) {
           noteFail(ip)
           return json(res, 401, { ok: false, error: 'Wrong password.' })
         }
-        const overview = () => {
-          const accounts = mgr.list()
-          const sum = mgr.summary()
-          // state / detail / name (of the first account) are kept for older clients
-          return { accounts, storage: storageInfo(), state: sum.state, detail: accounts.find((a) => a.state !== 'online')?.detail || '', name: accounts[0]?.name || '' }
+        // The browser session: a person only ever sees and controls the accounts of their own session ID.
+        let sess = null
+        if (body.session !== undefined && body.session !== null && String(body.session).trim() !== '') {
+          sess = parseSession(body.session)
+          if (!sess) return json(res, 400, { ok: false, error: 'That session ID is not valid.' })
         }
-        if (url === '/api/session') return json(res, 200, { ok: true, ...overview() })
+        const overview = () => {
+          const accounts = mgr.list(sess)
+          const bad = accounts.find((a) => a.state !== 'online')
+          // state / detail / name (of the first account) are kept for older clients
+          return { session: sess, accounts, storage: storageInfo(), state: !accounts.length ? 'no-cookies' : bad ? bad.state : 'online', detail: bad?.detail || '', name: accounts[0]?.name || '' }
+        }
+        if (url === '/api/session') {
+          if (!sess) sess = newSession() // a new browser: a fresh session ID
+          await mgr.adoptLegacy?.(sess)
+          return json(res, 200, { ok: true, ...overview() })
+        }
+        if (!sess) return json(res, 400, { ok: false, error: 'Missing session ID. Reload the page and log in again.' })
 
         if (url === '/api/disconnect') {
-          const list = mgr.list()
+          const list = mgr.list(sess)
           const id = body.id !== undefined ? String(body.id) : list.length === 1 ? String(list[0].id) : ''
           if (!id) return json(res, 400, { ok: false, error: 'Say which account to disconnect.', ...overview() })
-          const removed = await mgr.remove(id)
+          const removed = await mgr.remove(id, sess)
           if (!removed) return json(res, 404, { ok: false, error: 'That account is not connected.', ...overview() })
           return json(res, 200, { ok: true, message: 'Account disconnected. Its cookies and jobs were deleted.', ...overview() })
         }
 
         const n = normalizeAppState(body.appstate)
         if (n.error) return json(res, 400, { ok: false, error: n.error })
-        const r = await mgr.add(n.appState)
+        const r = await mgr.add(n.appState, sess)
         if (r.error) return json(res, 400, { ok: false, error: r.error, ...overview() })
         const s = r.bot.status()
         if (s.state === 'cookies-invalid') return json(res, 200, { ok: false, error: s.detail || 'Facebook did not accept these cookies.', ...overview() })
