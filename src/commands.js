@@ -315,13 +315,16 @@ async function targetLines(thread, threadInfo) {
   return `${name ? `${label}: ${name}\n` : ''}${label}ID: ${thread}`
 }
 
-export async function handleCommand(text, { quoted = '', quotedFromMe = false, threadID, engine, reply, listThreads, threadName, threadInfo, cps, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
+export async function handleCommand(text, { isOwner = true, quoted = '', quotedFromMe = false, threadID, engine, reply, listThreads, threadName, threadInfo, cps, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
   const P = prefix
   const raw = text.trim()
   if (!raw.startsWith(P)) return false
   // inside, every command is matched in its "+" form, so one set of patterns serves any prefix
   const T = '+' + raw.slice(P.length).trimStart()
   let m
+
+  // anyone but the owner may use ChatGPT only
+  if (!isOwner && !/^\+\s*chatgpt\b/i.test(T)) return false
 
   if (/^\+\s*help\s*$/i.test(T) || /^\+\s*commands\s*$/i.test(T)) {
     await reply(helpText(P))
@@ -442,6 +445,7 @@ export async function handleCommand(text, { quoted = '', quotedFromMe = false, t
   } else if (/^\+\s*chatgpt\b/i.test(T)) {
     let q = T.replace(/^\+\s*chatgpt/i, '').trim()
     if (/^(reset|clear|new)$/i.test(q)) {
+      if (!isOwner) return await reply('⚠️ Only the owner can reset the ChatGPT memory.'), true
       resetChat(threadID)
       return await reply(`🧹 ${bold('ChatGPT')} memory for this chat is cleared.`), true
     }

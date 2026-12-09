@@ -70,6 +70,7 @@ export class Bot {
     this.cps = cps || new CpStore() // saved messages (+CPSave); accounts.js shares one store between all accounts
     this.name = name || '' // display name of the connected Facebook account (shown on the dashboard)
     this.nameCache = new Map() // threadID -> { name, at }
+    this.aiCool = new Map() // senderID -> time of their last ChatGPT use (other people in groups)
     this.seenThreads = new Map() // threadID -> { isGroup } for chats with live activity (fallback chat list)
     this.watchdogTimer = null
     this.stateSeen = { state: null, since: now() }
@@ -405,9 +406,11 @@ export class Bot {
   // ── incoming events ─────────────────────────────────────────────────
   async #onEvent(event) {
     if (!event || (event.type !== 'message' && event.type !== 'message_reply')) return
-    if (String(event.senderID) !== this.ownID) return // only YOU can give commands
+    const fromOwner = String(event.senderID) === this.ownID
     const body = typeof event.body === 'string' ? event.body.trim() : ''
     if (!body.startsWith(this.prefix)) return
+    // Everyone else may use ONLY the ChatGPT command, and only inside groups. Every other command is YOU only.
+    if (!fromOwner && (event.isGroup !== true || !/^\+\s*chatgpt\b/i.test('+' + body.slice(this.prefix.length).trimStart()))) return
 
     const id = event.messageID
     if (id) {
@@ -420,7 +423,7 @@ export class Bot {
     // different IDs). The same text in the same chat within a few seconds is treated as ONE command.
     const now = Date.now()
     this.recent ??= new Map()
-    const dupKey = `${event.threadID}|${body}`
+    const dupKey = `${event.threadID}|${event.senderID}|${body}`
     if (now - (this.recent.get(dupKey) || 0) < 8000) {
       console.log(`[bot] ignored a duplicate of the same command (${event.type})`)
       return
@@ -428,14 +431,22 @@ export class Bot {
     this.recent.set(dupKey, now)
     if (this.recent.size > 100) for (const [k, t] of this.recent) if (now - t > 8000) this.recent.delete(k)
 
+    // one ChatGPT question per person every 15 seconds (keeps the free AI quota safe)
+    if (!fromOwner) {
+      const last = this.aiCool.get(String(event.senderID)) || 0
+      if (now - last < 15_000) return
+      this.aiCool.set(String(event.senderID), now)
+      if (this.aiCool.size > 200) for (const [k, t] of this.aiCool) if (now - t > 15_000) this.aiCool.delete(k)
+    }
+
     const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
     // when the command is a reply to a message, that message's text goes along (used by +ChatGPT)
     const mr = event.messageReply
     const quoted = typeof mr?.body === 'string' ? mr.body.trim().slice(0, 3000) : ''
-    const quotedFromMe = Boolean(mr) && String(mr.senderID) === this.ownID
+    const quotedFromMe = Boolean(mr) && String(mr.senderID) === String(event.senderID) // written by the person asking
     try {
-      await handleCommand(body, { quoted, quotedFromMe, threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), threadInfo: (id) => this.threadInfo(id, 6000), cps: this.cps, prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
+      await handleCommand(body, { isOwner: fromOwner, quoted, quotedFromMe, threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), threadInfo: (id) => this.threadInfo(id, 6000), cps: this.cps, prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
     } catch (e) {
       console.log(`[bot] command error: ${e?.message || e}`)
       await reply('⚠️ Something went wrong with that command.').catch(() => {})
