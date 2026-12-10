@@ -1,8 +1,14 @@
 // Time helpers. Everything the user sees or types is Pakistan time (PKT, UTC+5, no DST).
 
-const PKT_OFFSET_MS = 5 * 60 * 60 * 1000
+export const PKT_OFFSET_MS = 5 * 60 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
 const pad = (n) => String(n).padStart(2, '0')
+
+// The ms timestamp of the next midnight, Pakistan time.
+export function nextMidnightPKT(nowMs = Date.now()) {
+  const p = pktParts(nowMs)
+  return Date.UTC(p.y, p.mo - 1, p.d + 1) - PKT_OFFSET_MS
+}
 
 export function pktParts(ms) {
   const d = new Date(ms + PKT_OFFSET_MS)

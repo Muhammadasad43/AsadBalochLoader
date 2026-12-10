@@ -16,7 +16,7 @@
 
 import { parseDelay, parseWhen, formatDelay, formatWhen } from './time.js'
 import { MIN_DELAY_MS, MAX_DELAY_MS, SCOPE_LABEL } from './jobs.js'
-import { askChatGPT, resetChat } from './chatgpt.js'
+import { askChatGPT, resetChat, generateImage } from './chatgpt.js'
 import { bold, fixMarkdown } from './format.js'
 import { splitLines, previewText } from './lines.js'
 import { checkTextLong as checkText, CP_MAX_CHARS } from './cplong.js'
@@ -64,10 +64,14 @@ export function helpText(p = DEFAULT_PREFIX) {
     '',
     `⚙️ ${bold('Settings')}`,
     `${p}ChangePrefix <symbol>`,
+    `${p}NexusDisconnect` + ' (disconnects THIS account from the bot, deletes its data)',
     '',
     `🕒 ${bold('Formats')}`,
     'Delay: 5s · 2min · 1h (no delay = 45s)',
     'HaterName: that name + a space goes in front of every message line',
+    `In a group, anyone may use ${p}ChatGPT. Reply to one of its answers to keep asking, without typing it again.`,
+    `${p}ChatGPT generate image of <description> — makes a picture`,
+    `${p}ChatGPT bolo/say/repeat <text> — says that text back, no AI used`,
     'Time: 3:26PM · 3:26PM 30-Dec (PKT)',
   ].join('\n')
 }
@@ -315,13 +319,24 @@ async function targetLines(thread, threadInfo) {
   return `${name ? `${label}: ${name}\n` : ''}${label}ID: ${thread}`
 }
 
-export async function handleCommand(text, { isOwner = true, quoted = '', quotedFromMe = false, threadID, engine, reply, listThreads, threadName, threadInfo, cps, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
+// "bolo X" / "say X" / "repeat X" / "say it" (replying to a message): echoes X literally, no AI call.
+// Returns the text to send, or null when q is not one of these triggers.
+function literalSayText(q, quoted) {
+  const m = String(q || '').match(/^(?:bolo|say|repeat|kaho)\b\s*(?:(?:it|that|yeh|ye)\b)?\s*[:.\-]?\s*([\s\S]*)$/i)
+  if (!m) return null
+  let text = m[1].trim().replace(/^["'.\s]+|["'.\s]+$/g, '')
+  if (!text) text = String(quoted || '').trim()
+  return text || null
+}
+
+export async function handleCommand(text, { isOwner = true, quoted = '', quotedFromMe = false, images = [], groupName = '', askerName = '', history = [], threadID, engine, reply, replyAI, replyImage, disconnectSelf, listThreads, threadName, threadInfo, cps, prefix = DEFAULT_PREFIX, setPrefix, nowMs = Date.now() }) {
   const P = prefix
   const raw = text.trim()
   if (!raw.startsWith(P)) return false
   // inside, every command is matched in its "+" form, so one set of patterns serves any prefix
   const T = '+' + raw.slice(P.length).trimStart()
   let m
+  const say = replyAI || reply
 
   // anyone but the owner may use ChatGPT only
   if (!isOwner && !/^\+\s*chatgpt\b/i.test(T)) return false
@@ -338,6 +353,17 @@ export async function handleCommand(text, { isOwner = true, quoted = '', quotedF
       return await reply(`⚠️ Could not save the new prefix: ${String(e?.message || e).slice(0, 120)}`), true
     }
     await reply(`✅ ${bold('Prefix changed')} to: ${v.prefix}\n\nFrom now on start commands with ${v.prefix} (e.g. ${v.prefix}Help, ${v.prefix}ChangePrefix ${P}).`)
+  } else if (/^\+\s*nexus\s*disconnect\b/i.test(T)) {
+    if (!/confirm\s*$/i.test(T)) {
+      await reply(
+        `⚠️ This disconnects THIS Facebook account from the bot: its login, running Convo/Scheduler/Broadcast jobs and this chat's ChatGPT memory are deleted. This cannot be undone.\n\nTo go ahead: ${P}NexusDisconnect confirm`
+      )
+    } else if (!disconnectSelf) {
+      await reply('⚠️ Disconnecting is not available right now.')
+    } else {
+      await reply('👋 Disconnecting this account now. It will stop responding.')
+      disconnectSelf().catch(() => {})
+    }
   } else if (/^\+\s*take\s*group\s*ids?\s*$/i.test(T) || /^\+\s*take\s*inbox\s*ids?\s*$/i.test(T)) {
     const wantGroups = /group/i.test(T)
     if (!listThreads) return await reply('⚠️ Chat list is not available right now.'), true
@@ -449,12 +475,35 @@ export async function handleCommand(text, { isOwner = true, quoted = '', quotedF
       resetChat(threadID)
       return await reply(`🧹 ${bold('ChatGPT')} memory for this chat is cleared.`), true
     }
-    // replying to a message with the command: ChatGPT gets that message too
+    // replying to a message with the command (or just replying to one of its own answers): it gets that message too
     if (!q && quoted) q = 'Translate this message to English and explain what it means.'
-    if (!q) return await reply(`Ask something, e.g. ${P}ChatGPT what is the capital of Japan?\nOr reply to a message with ${P}ChatGPT what does he say`), true
-    const prompt = quoted ? `I am replying to this chat message${quotedFromMe ? ' (written by me)' : ''}:\n\"\"\"\n${quoted}\n\"\"\"\n\nMy request: ${q}` : q
-    const r = await askChatGPT(threadID, prompt)
-    await reply(r.error ? `⚠️ ${r.error}` : fixMarkdown(r.answer))
+    if (!q && !images.length) return await reply(`Ask something, e.g. ${P}ChatGPT what is the capital of Japan?\nOr reply to a message with ${P}ChatGPT what does he say\nOr just reply to one of my answers to keep asking, without typing ${P}ChatGPT again.`), true
+
+    // "bolo X" / "say X" / "repeat X" / "say it" (replying to something): says X back, literally, no AI call
+    const lit = literalSayText(q, quoted)
+    if (lit !== null) return await say(lit), true
+
+    // "generate/draw/make an image of X"
+    const img = q.match(/^(?:generate|create|make|draw)\s+(?:an?\s+|some\s+)?(?:image|picture|photo|art)(?:\s+of)?\s*[:,-]?\s*(.+)$/i)
+    if (img) {
+      const r = await generateImage(img[1].trim())
+      if (r.error) return await reply(`⚠️ ${r.error}`), true
+      if (!replyImage) return await reply('⚠️ Sending images is not available right now.'), true
+      try {
+        await replyImage(r.filePath, '')
+      } catch (e) {
+        await reply(`⚠️ Could not send the image: ${String(e?.message || e).slice(0, 150)}`)
+      } finally {
+        r.cleanup?.()
+      }
+      return true
+    }
+
+    const prompt = quoted
+      ? `I am replying to this chat message${quotedFromMe ? ' (written by me)' : ''}:\n\"\"\"\n${quoted}\n\"\"\"\n\nMy request: ${q || '(see the attached image)'}`
+      : q || 'Describe this image, and read out any text it contains.'
+    const r = await askChatGPT(threadID, prompt, { images, context: { groupName, askerName, history } })
+    await say(r.error ? `⚠️ ${r.error}` : fixMarkdown(r.answer))
   } else {
     return false // unknown "+something": ignore, it may just be normal chat
   }
