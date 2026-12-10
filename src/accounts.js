@@ -31,7 +31,7 @@ export class AccountManager {
   }
 
   #makeBot(id, name) {
-    const bot = new Bot({ loginFn: this.loginFn, now: this.now, id, name, cps: this.cps, onName: () => this.#saveIndex(), onDisconnectSelf: () => this.remove(id) })
+    const bot = new Bot({ loginFn: this.loginFn, now: this.now, id, name, cps: this.cps, onName: () => this.#saveIndex() })
     bot.engine = this.engine ? this.engine.forAccount(id) : null
     return bot
   }

@@ -1,14 +1,9 @@
 // Facebook Messenger connection (via the unofficial fca library, logged in with cookies).
 
-import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import { kvGet, kvSet, kvDelete, encrypt, decrypt, storageInfo } from './storage.js'
 import { handleCommand, WELCOME, DEFAULT_PREFIX } from './commands.js'
 import { LongCpStore as CpStore } from './cplong.js'
-import { resetChat } from './chatgpt.js'
-import { nextMidnightPKT } from './time.js'
-
-const MAX_TIMER_MS = 2 ** 31 - 1
 
 const require = createRequire(import.meta.url)
 
@@ -53,7 +48,7 @@ const COOKIE_PROBLEM = /not logged in|checkpoint|login[_ ]blocked|login approval
 
 export class Bot {
   // id = the Facebook user id of this account (set by accounts.js). Without an id the bot uses the old single-account keys.
-  constructor({ loginFn, now = Date.now, id = null, name = '', cps = null, onName = null, onDisconnectSelf = null } = {}) {
+  constructor({ loginFn, now = Date.now, id = null, name = '', cps = null, onName = null } = {}) {
     this.loginFn = loginFn || null // lazy: the real library is only loaded when needed
     this.engine = null
     this.api = null
@@ -72,17 +67,11 @@ export class Bot {
     this.appKey = this.id ? `appstate:${this.id}` : 'appstate' // where this account's (encrypted) cookies are stored
     this.prefixKey = this.id ? `prefix:${this.id}` : 'prefix'
     this.onName = onName
-    this.onDisconnectSelf = onDisconnectSelf // set by accounts.js: fully disconnects and wipes this account
     this.cps = cps || new CpStore() // saved messages (+CPSave); accounts.js shares one store between all accounts
     this.name = name || '' // display name of the connected Facebook account (shown on the dashboard)
     this.nameCache = new Map() // threadID -> { name, at }
     this.aiCool = new Map() // senderID -> time of their last ChatGPT use (other people in groups)
     this.seenThreads = new Map() // threadID -> { isGroup } for chats with live activity (fallback chat list)
-    this.userNames = new Map() // userID -> display name (lazy lookup; gives ChatGPT a sense of who is talking)
-    this.history = new Map() // threadID -> last ~16 messages seen [{ who, text }] (context for ChatGPT, not just commands)
-    this.aiMsgIds = new Map() // threadID -> Set of messageIDs this bot sent as an AI answer (so a plain reply continues it)
-    this.purgeTimer = null
-    this.warnedNoDelete = false
     this.watchdogTimer = null
     this.stateSeen = { state: null, since: now() }
   }
@@ -161,94 +150,11 @@ export class Bot {
   async send(threadID, text) {
     const api = this.api
     if (!api || this.state !== 'online') throw new Error('not connected to Facebook')
-    let last
     for (const part of chunk(text)) {
-      last = await new Promise((resolve, reject) => {
+      await new Promise((resolve, reject) => {
         api.sendMessage(part, String(threadID), (err, info) => (err ? reject(err instanceof Error ? err : new Error(err.error || JSON.stringify(err))) : resolve(info)))
       })
     }
-    return last
-  }
-
-  // Sends a local image file (with an optional caption). UNTESTED against a live account: fca-unofficial-style
-  // libraries usually accept { body, attachment: fs.createReadStream(path) }, but this has not been confirmed here.
-  async sendImage(threadID, filePath, caption = '') {
-    const api = this.api
-    if (!api || this.state !== 'online') throw new Error('not connected to Facebook')
-    return new Promise((resolve, reject) => {
-      api.sendMessage({ body: caption || '', attachment: fs.createReadStream(filePath) }, String(threadID), (err, info) =>
-        err ? reject(err instanceof Error ? err : new Error(err.error || JSON.stringify(err))) : resolve(info)
-      )
-    })
-  }
-
-  #rememberUserName(id) {
-    const key = String(id)
-    if (this.userNames.has(key) || !this.api || typeof this.api.getUserInfo !== 'function') return
-    this.userNames.set(key, '') // placeholder, so we do not ask twice at once
-    this.api.getUserInfo(key, (err, info) => {
-      const n = String(info?.[key]?.name || '').trim()
-      if (n) this.userNames.set(key, n)
-    })
-  }
-
-  #pushHistory(threadID, who, text) {
-    if (!text) return
-    const h = this.history.get(threadID) || []
-    h.push({ who, text: String(text).slice(0, 300) })
-    while (h.length > 16) h.shift()
-    this.history.set(threadID, h)
-  }
-
-  #markAiMessage(threadID, messageID) {
-    if (!messageID) return
-    const s = this.aiMsgIds.get(threadID) || new Set()
-    s.add(messageID)
-    if (s.size > 40) s.delete(s.values().next().value)
-    this.aiMsgIds.set(threadID, s)
-  }
-
-  // ── daily chat purge (12 AM PKT) ─────────────────────────────────────
-  // Deletes every chat this account can see from ITS OWN side, every day, silently (no message is sent about
-  // it, to anyone). NOTE: this is UNVERIFIED — it depends on the login library exposing a deleteThread()
-  // method, which has not been confirmed for @dongdev/fca-unofficial. If it is missing, this logs a warning
-  // once and does nothing further; nothing in the bot breaks either way. Also note "deleting a thread" on
-  // Messenger normally only removes it from YOUR OWN inbox — it does not delete it for the other person.
-  #scheduleDailyPurge() {
-    clearTimeout(this.purgeTimer)
-    const wait = Math.min(Math.max(1000, nextMidnightPKT(this.now()) - this.now()), MAX_TIMER_MS)
-    this.purgeTimer = setTimeout(() => this.#runDailyPurge().finally(() => this.#scheduleDailyPurge()), wait)
-    this.purgeTimer.unref?.()
-  }
-
-  async #runDailyPurge() {
-    if (!this.api || this.state !== 'online') return // will be retried at tomorrow's scheduled time
-    if (typeof this.api.deleteThread !== 'function') {
-      if (!this.warnedNoDelete) {
-        this.warnedNoDelete = true
-        console.log(`[bot ${this.id}] daily purge: this login library has no deleteThread(); skipping (nothing else is affected)`)
-      }
-      return
-    }
-    let threads
-    try {
-      threads = await this.listThreads(2000)
-    } catch (e) {
-      console.log(`[bot ${this.id}] daily purge: could not list chats: ${e?.message || e}`)
-      return
-    }
-    let ok = 0
-    let fail = 0
-    for (const t of threads) {
-      try {
-        await new Promise((resolve, reject) => this.api.deleteThread(t.threadID, (err) => (err ? reject(err) : resolve())))
-        ok++
-      } catch {
-        fail++
-      }
-      await new Promise((r) => setTimeout(r, 400)) // gentle pace, not all at once
-    }
-    console.log(`[bot ${this.id}] daily purge: removed ${ok} chat(s) from this account's inbox${fail ? `, ${fail} failed` : ''}`)
   }
 
 
@@ -383,21 +289,12 @@ export class Bot {
     this.state = 'no-cookies'
     this.detail = ''
     this.name = ''
-    // this account's own caches and ChatGPT memory: no reason to keep them for an account that is gone
-    for (const t of this.history.keys()) resetChat(t)
-    this.history.clear()
-    this.aiMsgIds.clear()
-    this.nameCache.clear()
-    this.userNames.clear()
-    this.seenThreads.clear()
-    this.aiCool.clear()
   }
 
   async disconnect() {
     this.session++
     clearTimeout(this.retryTimer)
     clearInterval(this.saveTimer)
-    clearTimeout(this.purgeTimer)
     try {
       if (typeof this.stopListening === 'function') this.stopListening()
       else if (typeof this.stopListening?.stopListening === "function") this.stopListening.stopListening()
@@ -448,7 +345,6 @@ export class Bot {
     this.retries = 0
     console.log('[bot] connected to Facebook')
     this.#loadName(api)
-    this.#scheduleDailyPurge()
 
     this.stopListening = api.listenMqtt((err, event) => {
       if (mySession !== this.session) return
@@ -511,25 +407,10 @@ export class Bot {
   async #onEvent(event) {
     if (!event || (event.type !== 'message' && event.type !== 'message_reply')) return
     const fromOwner = String(event.senderID) === this.ownID
-    const threadID0 = String(event.threadID)
     const body = typeof event.body === 'string' ? event.body.trim() : ''
-
-    // a light memory of the chat (every message, not only commands): gives ChatGPT a sense of what is going on
-    if (body) {
-      this.#rememberUserName(event.senderID)
-      this.#pushHistory(threadID0, fromOwner ? 'me' : this.userNames.get(String(event.senderID)) || String(event.senderID), body)
-    }
-
-    const isCommand = body.startsWith(this.prefix)
-    // a plain reply to one of the bot's own AI answers continues that conversation, without typing the command again
-    const mr0 = event.messageReply
-    const continuesAi = !isCommand && Boolean(body) && mr0 && this.aiMsgIds.get(threadID0)?.has(mr0.messageID)
-    if (!isCommand && !continuesAi) return
-    // Everyone else may use ONLY the ChatGPT command (or continue one), and only inside groups. Everything else is YOU only.
-    if (!fromOwner) {
-      if (event.isGroup !== true) return
-      if (isCommand && !/^\+\s*chatgpt\b/i.test('+' + body.slice(this.prefix.length).trimStart())) return
-    }
+    if (!body.startsWith(this.prefix)) return
+    // Everyone else may use ONLY the ChatGPT command, and only inside groups. Every other command is YOU only.
+    if (!fromOwner && (event.isGroup !== true || !/^\+\s*chatgpt\b/i.test('+' + body.slice(this.prefix.length).trimStart()))) return
 
     const id = event.messageID
     if (id) {
@@ -558,51 +439,14 @@ export class Bot {
       if (this.aiCool.size > 200) for (const [k, t] of this.aiCool) if (now - t > 15_000) this.aiCool.delete(k)
     }
 
-    const threadID = threadID0
+    const threadID = String(event.threadID)
     const reply = (t) => this.send(threadID, t)
-    const replyAI = async (t) => {
-      const info = await this.send(threadID, t)
-      this.#markAiMessage(threadID, info?.messageID)
-      return info
-    }
-    const replyImage = async (filePath, caption) => {
-      const info = await this.sendImage(threadID, filePath, caption)
-      this.#markAiMessage(threadID, info?.messageID)
-      return info
-    }
-    // when the command is a reply to a message, that message's text goes along too (used by +ChatGPT)
-    const mr = mr0
+    // when the command is a reply to a message, that message's text goes along (used by +ChatGPT)
+    const mr = event.messageReply
     const quoted = typeof mr?.body === 'string' ? mr.body.trim().slice(0, 3000) : ''
     const quotedFromMe = Boolean(mr) && String(mr.senderID) === String(event.senderID) // written by the person asking
-    const images = Array.isArray(event.attachments) ? event.attachments.filter((a) => a?.type === 'photo' && a.url).map((a) => a.url) : []
-    const bodyForCommand = isCommand ? body : `${this.prefix}ChatGPT ${body}`
-    let groupName = ''
-    if (event.isGroup === true) {
-      try { groupName = (await this.threadInfo(threadID, 4000)).name } catch {}
-    }
-    const askerName = fromOwner ? 'the account owner' : this.userNames.get(String(event.senderID)) || 'a group member'
     try {
-      await handleCommand(bodyForCommand, {
-        isOwner: fromOwner,
-        quoted,
-        quotedFromMe,
-        images,
-        groupName,
-        askerName,
-        history: this.history.get(threadID) || [],
-        threadID,
-        engine: this.engine,
-        reply,
-        replyAI,
-        replyImage,
-        disconnectSelf: this.onDisconnectSelf ? () => this.onDisconnectSelf() : null,
-        listThreads: () => this.listThreads(),
-        threadName: (id) => this.threadName(id),
-        threadInfo: (id) => this.threadInfo(id, 6000),
-        cps: this.cps,
-        prefix: this.prefix,
-        setPrefix: (p) => this.setPrefix(p),
-      })
+      await handleCommand(body, { isOwner: fromOwner, quoted, quotedFromMe, threadID, engine: this.engine, reply, listThreads: () => this.listThreads(), threadName: (id) => this.threadName(id), threadInfo: (id) => this.threadInfo(id, 6000), cps: this.cps, prefix: this.prefix, setPrefix: (p) => this.setPrefix(p) })
     } catch (e) {
       console.log(`[bot] command error: ${e?.message || e}`)
       await reply('⚠️ Something went wrong with that command.').catch(() => {})
